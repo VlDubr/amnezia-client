@@ -35,6 +35,8 @@ The design is in `docs/superpowers/specs/2026-09-26-amnezia-panel-design.md`.
 | MTProxy (`amnezia-mtproxy`) | yes | additional secret removed / re-added (the admin's main secret is not managed) | not available | `tg://proxy` link, QR |
 | IKEv2 (`amnezia-ipsec`) | no, install it from the AmneziaVPN app | serial added to / removed from the CA's CRL; delete also removes the certificate | not available | `vpn://` key, `.mobileconfig` |
 
+The QR code for the AmneziaVPN app is emitted in its scanner's format: a short payload (service links) is a single QR, a long `vpn://` key is a series of QR chunks (the same format as the Qt client: base64url of a QDataStream `magic 1984, count, index, QByteArray` frame — 850 data bytes per chunk with a 4-byte length prefix). The web cabinet shows the series with a pager — scan the frames in order and the app reassembles the key itself.
+
 Changing the client list of Xray, SOCKS5, Telemt and MTProxy restarts that container, which drops its connections for a moment.
 
 OpenVPN over Cloak or ShadowSocks and ShadowSocks over Xray are not supported: the current AmneziaVPN sources no longer contain server scripts for them.
@@ -63,10 +65,10 @@ curl -X PATCH https://panel.example/api/admin/servers/1/containers/amnezia-xray/
   -d '{"mobile_fingerprint": "ios", "fragment": {"length": "50-100"}}'
 ```
 
-- `mobile_fingerprint` — REALITY fingerprint of the mobile profile: `firefox` (default) or `ios`;
+- `mobile_fingerprint` — REALITY fingerprint of the mobile profile: `chrome`, `firefox` (default), `safari`, `ios`, `android`, `edge` or `random`; it applies to every AmneziaVPN profile — the mobile JSON, the `vless://` link and the plain JSON (the "Config for AmneziaWG / WireGuard" block);
 - `fragment.length` / `fragment.interval` — `from-to` ranges (defaults `100-200` / `10-20`; a common fallback is `50-100`); `packets` stays `tlshello`;
-- `mihomo_fingerprint` — `chrome` (default), `firefox`, `safari`, `ios`, `android`, `edge` or `random`;
-- `spider_x` — the REALITY spider path, default `""`.
+- `mihomo_fingerprint` — `chrome` (default), `firefox`, `safari`, `ios`, `android`, `edge` or `random`; only for the mihomo (Clash) YAML profile;
+- `spider_x` — the REALITY spider path, default `""` (an empty path is sent as `/` in the `vless://` link).
 
 PATCH merges the given keys; an explicit `null` resets a key to its default. GET on the same path returns the stored overrides and the effective values. The options live in the panel database (`server_containers.render_options_json`), are never written to `server.json` and survive syncs. They apply to configs rendered afterwards: re-download and re-import them on the devices. The invariant report lists the active overrides.
 

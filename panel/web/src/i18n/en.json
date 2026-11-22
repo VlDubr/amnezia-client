@@ -97,6 +97,7 @@
     "vpn_key": "Key for the AmneziaVPN app",
     "native": "Config for AmneziaWG / WireGuard",
     "qr": "QR code for the AmneziaVPN app",
+    "qr_part": "QR {{index}} of {{total}} — scan them in order",
     "how": "Paste the key into the AmneziaVPN app or scan the QR code.",
     "unavailable": "This config was imported from the server and the panel has no keys for it. It cannot be issued again — create a new one.",
     "link": "Connection link",

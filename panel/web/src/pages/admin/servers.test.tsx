@@ -248,7 +248,9 @@ describe("server page", () => {
     );
     renderApp("/admin/servers/10");
     expect(await screen.findByRole("button", { name: "Сохранить" })).toBeDisabled();  // nothing changed yet
-    await userEvent.click(await screen.findByRole("radio", { name: "ios" }));
+    // jsdom keeps the Mantine dropdown display:none, so pick the option with the keyboard, not a click.
+    await userEvent.click(await screen.findByRole("combobox", { name: "Fingerprint мобильного профиля" }));
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}{Enter}");  // firefox → safari → ios
     const length = screen.getByLabelText(/Длина фрагмента/);
     await userEvent.clear(length);
     await userEvent.type(length, "50-100");
@@ -274,7 +276,8 @@ describe("server page", () => {
       }),
     );
     renderApp("/admin/servers/10");
-    await userEvent.click(await screen.findByRole("radio", { name: "ios" }));
+    await userEvent.click(await screen.findByRole("combobox", { name: "Fingerprint мобильного профиля" }));
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}{Enter}");  // firefox → safari → ios
     await userEvent.click(screen.getByRole("button", { name: "Сохранить" }));
     await waitFor(() => expect(patched).toEqual({ mobile_fingerprint: "ios" }));
   });

@@ -1,4 +1,5 @@
-import { Alert, Anchor, Box, Button, Code, CopyButton, Group, Modal, Stack, Text } from "@mantine/core";
+import { Alert, Anchor, Box, Button, Code, CopyButton, Group, Modal, Pagination, Stack, Text } from "@mantine/core";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Export } from "../api/types";
 import { CopyField } from "./CopyField";
@@ -38,7 +39,12 @@ function FileBlock({ label, filename, content }: { label: string; filename: stri
 /** Shows a config the way the Qt client's share page does: vpn:// key, QR code and the native config files. */
 export function ShareModal({ opened, name, data, onClose }: Props) {
   const { t } = useTranslation();
-  const qrIsSvg = !!data && data.qr_svg.trimStart().startsWith("<svg");
+  const [frame, setFrame] = useState(0);
+  useEffect(() => setFrame(0), [data]);
+  // A long vpn:// key is split into several QR chunks the app scans in order; short links give one frame.
+  const frames = (data?.qr_svgs?.length ? data.qr_svgs : data ? [data.qr_svg] : [])
+    .filter((s) => s.trimStart().startsWith("<svg"));
+  const current = Math.min(frame, frames.length - 1);
 
   return (
     <Modal opened={opened} onClose={onClose} title={t("share.title", { name })} size="lg">
@@ -54,11 +60,18 @@ export function ShareModal({ opened, name, data, onClose }: Props) {
           ) : (
             <CopyField label={t("share.link")} value={data.native} />
           )}
-          {qrIsSvg && (
+          {frames.length > 0 && (
             <Box>
-              <Text size="sm" fw={500} mb={4}>
-                {t("share.qr")}
-              </Text>
+              <Group justify="space-between" mb={4}>
+                <Text size="sm" fw={500}>
+                  {t("share.qr")}
+                </Text>
+                {frames.length > 1 && (
+                  <Text size="xs" c="dimmed">
+                    {t("share.qr_part", { index: current + 1, total: frames.length })}
+                  </Text>
+                )}
+              </Group>
               <Box
                 className="panel-qr"
                 maw={280}
@@ -67,8 +80,13 @@ export function ShareModal({ opened, name, data, onClose }: Props) {
                 p="xs"
                 style={{ borderRadius: 8 }}
                 // Backend-generated SVG (segno); rendered only when it is an SVG document.
-                dangerouslySetInnerHTML={{ __html: data.qr_svg }}
+                dangerouslySetInnerHTML={{ __html: frames[current] }}
               />
+              {frames.length > 1 && (
+                <Group justify="center" mt="xs">
+                  <Pagination total={frames.length} value={current + 1} onChange={(p) => setFrame(p - 1)} size="sm" />
+                </Group>
+              )}
             </Box>
           )}
           {data.vpn_key && <FileBlock label={t("share.native")} filename={data.native_filename} content={data.native} />}

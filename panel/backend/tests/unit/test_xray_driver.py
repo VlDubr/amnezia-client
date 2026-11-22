@@ -267,7 +267,7 @@ async def test_render_mobile_profile_and_vless_link():
     assert link.scheme == "vless" and link.username == UUID_B and link.hostname == "vpn.example.com"
     assert link.port == 443 and q["security"] == "reality" and q["pbk"] == PUB_KEY and q["sid"] == "abcd1234"
     assert q["sni"] == "www.googletagmanager.com" and q["flow"] == "xtls-rprx-vision" and q["type"] == "tcp"
-    assert q["fp"] == "chrome"  # the link is for clients without fragmentation, not for the mobile profile
+    assert q["fp"] == "firefox"  # the link is an AmneziaVPN profile: it follows the mobile fingerprint
     assert urllib.parse.unquote(link.fragment) == "NL"
 
 
@@ -503,6 +503,20 @@ async def test_render_options_partial_override_keeps_the_other_defaults():
     assert "Render options (admin overrides)" in report_of(out)
 
 
+async def test_link_and_plain_profile_follow_the_fingerprint_options():
+    remote = xray_remote()
+    driver = get_driver(XRAY)
+    params = await driver.read_params(remote)
+    options = {"mobile_fingerprint": "android", "mihomo_fingerprint": "safari", "spider_x": "/news"}
+    out = driver.render(ClientMaterial(UUID_A, {"secret": UUID_A}), params, "h", ("", ""), "x", options)
+    client = rendered_client(out)
+    assert client["outbounds"][0]["streamSettings"]["realitySettings"]["fingerprint"] == "android"
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(out.native).query))
+    assert q["fp"] == "android" and q["spx"] == "/news"
+    doc = yaml.safe_load(next(f.content for f in out.extra_files if f.kind == "mihomo_yaml"))
+    assert doc["proxies"][0]["client-fingerprint"] == "safari"  # mihomo keeps its own fingerprint
+
+
 def test_effective_render_options_merges_sparse_overrides():
     from app.drivers.xray import DEFAULT_RENDER_OPTIONS
 
@@ -523,7 +537,9 @@ def test_render_options_model_validation():
 
     XrayRenderOptions.model_validate({"mobile_fingerprint": "ios", "spider_x": "/",
                                       "fragment": {"length": "50-100", "interval": "0-0"}})
-    for bad in ({"mobile_fingerprint": "chrome"}, {"mihomo_fingerprint": "netscape"},
+    for fp in ("chrome", "firefox", "safari", "ios", "android", "edge", "random"):
+        XrayRenderOptions.model_validate({"mobile_fingerprint": fp})
+    for bad in ({"mobile_fingerprint": "netscape"}, {"mihomo_fingerprint": "netscape"},
                 {"fragment": {"length": "200-100"}}, {"fragment": {"length": "0-10"}},
                 {"fragment": {"interval": "10-70000"}}, {"fragment": {"length": "50"}},
                 {"fragment": {"length": "１００-２００"}},  # fullwidth Unicode digits: Xray cannot parse them

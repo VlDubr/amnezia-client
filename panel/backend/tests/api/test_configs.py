@@ -51,6 +51,7 @@ async def test_create_and_export_config(db, client, admin_token, app, fake_remot
     export = detail["export"]
     assert export["native"].startswith("[Interface]") and "Address = 10.8.1.3/32" in export["native"]
     assert export["qr_svg"].startswith("<svg") and export["native_filename"] == "Phone.conf"
+    assert export["qr_svgs"][0] == export["qr_svg"] and len(export["qr_svgs"]) >= 1
     assert export["files"] == []
     doc = decode_vpn_key(export["vpn_key"])
     assert doc["hostName"] == "203.0.113.10" and doc["description"] == "Phone"
@@ -237,6 +238,7 @@ async def test_service_export_has_qr_of_the_link(db, client, admin_token, app, f
     from app.render.qr import qr_svg
 
     assert export["qr_svg"] == qr_svg("tg://proxy?server=h&port=1&secret=ee00")  # QR of the link, not of ""
+    assert export["qr_svgs"] == [qr_svg("tg://proxy?server=h&port=1&secret=ee00")]
 
 
 async def test_export_lists_the_extra_files(db, client, admin_token, app, fake_remote, monkeypatch):
@@ -317,7 +319,7 @@ async def test_xray_render_options_api_and_export(db, client, admin_token, app, 
     r = await client.patch(url, json={"mobile_fingerprint": None, "fragment": None}, headers=hdr)
     assert r.json()["options"] == {} and r.json()["effective"]["mobile_fingerprint"] == "firefox"
 
-    for bad in ({"mobile_fingerprint": "chrome"}, {"fragment": {"length": "200-100"}}, {"spider_x": "blog"},
+    for bad in ({"mobile_fingerprint": "netscape"}, {"fragment": {"length": "200-100"}}, {"spider_x": "blog"},
                 {"fragment": {"length": "１００-２００"}}, {"fragmnt": {}}, {"fragment": {"lenght": "50-100"}}):
         assert (await client.patch(url, json=bad, headers=hdr)).status_code == 422
 

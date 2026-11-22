@@ -44,6 +44,8 @@ EXPECTED_CORE_VERSION = "26.7.28"
 FRAGMENT_TAG = "frag"
 # chrome without fragmentation does not work on mobile networks; ios is the fallback if firefox fails.
 MOBILE_FINGERPRINT = "firefox"
+# The same uTLS presets the mihomo profile offers; firefox is the default for mobile networks.
+FINGERPRINTS = ("chrome", "firefox", "safari", "ios", "android", "edge", "random")
 DEFAULT_RENDER_OPTIONS: dict[str, Any] = {
     "mobile_fingerprint": MOBILE_FINGERPRINT,
     "fragment": {"length": "100-200", "interval": "10-20"},  # packets stays tlshello
@@ -84,7 +86,7 @@ class XrayRenderOptions(BaseModel):
     """Admin overrides for rendering client configs; an explicit null resets the key to its default."""
     model_config = ConfigDict(extra="forbid")
 
-    mobile_fingerprint: Literal["firefox", "ios"] | None = None
+    mobile_fingerprint: Literal["chrome", "firefox", "safari", "ios", "android", "edge", "random"] | None = None
     fragment: FragmentOptions | None = None
     mihomo_fingerprint: Literal["chrome", "firefox", "safari", "ios", "android", "edge", "random"] | None = None
     spider_x: str | None = Field(default=None, max_length=256)
@@ -475,17 +477,19 @@ class XrayDriver:
                 c.tx = value
         return counters
 
-    def _client_stream(self, params: dict[str, Any]) -> dict[str, Any]:
+    def _client_stream(self, params: dict[str, Any], opts: dict[str, Any]) -> dict[str, Any]:
         stream = copy.deepcopy(params.get("stream", {}))
         if stream.get("security") == "reality":
             server = stream.get("realitySettings", {})
             names = server.get("serverNames") or [DEFAULT_SITE]
             stream["realitySettings"] = {
-                "fingerprint": server.get("fingerprint", "chrome"),
+                # The link and the plain JSON are the AmneziaVPN profiles ("Config for AmneziaWG / WireGuard"
+                # block): they follow the mobile fingerprint, not the server.json value pinned to chrome.
+                "fingerprint": opts["mobile_fingerprint"],
                 "serverName": names[0],
                 "publicKey": params.get("public_key", ""),
                 "shortId": params.get("short_id", ""),
-                "spiderX": "",
+                "spiderX": opts["spider_x"],
             }
         else:
             # Server-side leftovers have no business in a client config; params cached by older drivers
@@ -497,15 +501,16 @@ class XrayDriver:
             stream["tlsSettings"] = {k: tls[k] for k in ("serverName", "alpn", "fingerprint") if k in tls}
         return stream
 
-    def _vless_link(self, client_id: str, flow: str, params: dict[str, Any], host: str, name: str) -> str:
+    def _vless_link(self, client_id: str, flow: str, params: dict[str, Any], host: str, name: str,
+                    opts: dict[str, Any]) -> str:
         stream = params.get("stream", {})
         security = stream.get("security", "none")
         query: dict[str, str] = {"type": stream.get("network", "tcp"), "security": security,
                                  "encryption": "none"}
         if security == "reality":
-            rs = self._client_stream(params)["realitySettings"]
+            rs = self._client_stream(params, opts)["realitySettings"]
             query.update({"pbk": rs["publicKey"], "sid": rs["shortId"], "sni": rs["serverName"],
-                          "fp": rs["fingerprint"], "spx": "/"})
+                          "fp": rs["fingerprint"], "spx": rs["spiderX"] or "/"})
         elif security == "tls":
             tls = stream.get("tlsSettings", {})
             query.update({k: v for k, v in (("sni", tls.get("serverName")), ("fp", tls.get("fingerprint")),
@@ -570,7 +575,8 @@ class XrayDriver:
             ],
         }
 
-    def _plain_client(self, client_id: str, flow: str, params: dict[str, Any], host: str) -> dict[str, Any]:
+    def _plain_client(self, client_id: str, flow: str, params: dict[str, Any], host: str,
+                      opts: dict[str, Any]) -> dict[str, Any]:
         """Client JSON for servers the mobile fragment profile does not cover (tls, xhttp, other transports)."""
         user: dict[str, Any] = {"id": client_id, "encryption": "none"}
         if flow:
@@ -582,7 +588,7 @@ class XrayDriver:
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {"vnext": [{"address": host, "port": int(params["port"]), "users": [user]}]},
-                "streamSettings": self._client_stream(params),
+                "streamSettings": self._client_stream(params, opts),
             }],
         }
 
@@ -619,8 +625,8 @@ class XrayDriver:
             if (FRAGMENT_TAG not in [o.get("tag") for o in outbounds]
                     or stream.get("sockopt", {}).get("dialerProxy") != FRAGMENT_TAG):
                 raise ValueError("profile A: the fragment outbound and sockopt.dialerProxy must match")
-            if stream["realitySettings"]["fingerprint"] not in ("firefox", "ios"):
-                raise ValueError("profile A: the mobile fingerprint must be firefox or ios")
+            if stream["realitySettings"]["fingerprint"] not in FINGERPRINTS:
+                raise ValueError("profile A: the mobile fingerprint must be a known uTLS preset")
         if mihomo_yaml is not None:
             proxy = yaml.safe_load(mihomo_yaml)["proxies"][0]
             if "xhttp-opts" in proxy or "alpn" in proxy or proxy.get("network") == "xhttp":
@@ -640,7 +646,7 @@ class XrayDriver:
         mobile = network == "tcp" and stream.get("security") == "reality"
         flow = "" if network == "xhttp" else self._live_flow(material, params)
         client = (self._mobile_client(client_id, flow, params, host, opts) if mobile
-                  else self._plain_client(client_id, flow, params, host))
+                  else self._plain_client(client_id, flow, params, host, opts))
         mihomo = self._mihomo_config(client_id, flow, params, host, description, opts) if mobile else None
         self._validate_artifacts(client, mihomo, mobile)
         doc = {
@@ -665,7 +671,7 @@ class XrayDriver:
         files.append(ExtraFile("invariants", download_filename(f"{description} invariants", "txt"),
                                _report_text(checks, params, host, description, json_name, yaml_name, link_name,
                                             mobile, options, opts)))
-        return Rendered(encode_vpn_key(doc), self._vless_link(client_id, flow, params, host, description),
+        return Rendered(encode_vpn_key(doc), self._vless_link(client_id, flow, params, host, description, opts),
                         link_name, files)
 
 

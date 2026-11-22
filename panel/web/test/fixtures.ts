@@ -8,6 +8,7 @@ export const EXPORT = {
   native_filename: "nl-1.conf",
   files: [],
   qr_svg: "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+  qr_svgs: ["<svg xmlns='http://www.w3.org/2000/svg'></svg>"],
 };
 
 export function config(over: Partial<Config> = {}): Config {

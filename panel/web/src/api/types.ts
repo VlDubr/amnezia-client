@@ -25,7 +25,7 @@ export type MyServer = { id: number; name: string; containers: ContainerRef[]; l
 /** Another download of the same config, e.g. the Xray client JSON (`kind` names its label). */
 export type ExportFile = { kind: string; filename: string; content: string };
 
-export type Export = { vpn_key: string; native: string; native_filename: string; files: ExportFile[]; qr_svg: string };
+export type Export = { vpn_key: string; native: string; native_filename: string; files: ExportFile[]; qr_svg: string; qr_svgs?: string[] };
 
 export type Config = {
   id: number;
@@ -92,7 +92,7 @@ export type ServerInfo = {
 };
 
 export type XrayRenderOptionsPatch = {
-  mobile_fingerprint?: "firefox" | "ios" | null;
+  mobile_fingerprint?: string | null;
   fragment?: { length?: string | null; interval?: string | null } | null;
   mihomo_fingerprint?: string | null;
   spider_x?: string | null;

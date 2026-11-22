@@ -15,7 +15,7 @@ from app.domain.rules import UserState, is_config_active, user_status
 from app.drivers.base import ClientMaterial, get_driver
 from app.errors import ApiError
 from app.jobs.locks import server_lock
-from app.render.qr import qr_svg
+from app.render.qr import qr_series
 from app.services.materials import has_private_part, seal, unseal
 from app.services.reconcile import revoke
 from app.ssh.conn import RemoteError
@@ -145,7 +145,9 @@ async def export_config(db: AsyncSession, state: Any, cfg: Config) -> dict[str, 
     except ValueError as e:
         # The driver refuses to hand out a config that cannot work (e.g. Xray server invariants failed).
         raise ApiError(422, "render_failed", str(e)) from e
+    # The app scanner wants the chunked series for long keys; qr_svg stays the first frame for old clients.
+    frames = qr_series(rendered.vpn_key or rendered.native)
     return {"vpn_key": rendered.vpn_key, "native": rendered.native, "native_filename": rendered.native_filename,
             "files": [{"kind": f.kind, "filename": f.filename, "content": f.content} for f in rendered.extra_files],
             # Services (SOCKS5, Telegram proxies) have no vpn:// key; their QR is the link itself.
-            "qr_svg": qr_svg(rendered.vpn_key or rendered.native)}
+            "qr_svg": frames[0], "qr_svgs": frames}

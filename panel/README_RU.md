@@ -35,6 +35,8 @@
 | MTProxy (`amnezia-mtproxy`) | да | дополнительный секрет удаляется / добавляется снова (основной секрет администратора панель не трогает) | нет | ссылка `tg://proxy`, QR |
 | IKEv2 (`amnezia-ipsec`) | нет, устанавливается из приложения AmneziaVPN | серийный номер добавляется в CRL центра сертификации / убирается из него; удаление также удаляет сертификат | нет | ключ `vpn://`, `.mobileconfig` |
 
+QR-код для приложения AmneziaVPN выдаётся в формате его сканера: короткий payload (ссылки сервисов) — один QR, длинный ключ `vpn://` — серия QR-чанков (тот же формат, что у Qt-клиента: base64url от кадра QDataStream `magic 1984, count, index, QByteArray` — данные по 850 байт с 4-байтовым префиксом длины). В веб-кабинете серия показывается с переключателем — сканируйте кадры по очереди, приложение собирает ключ само.
+
 При изменении списка клиентов Xray, SOCKS5, Telemt и MTProxy контейнер перезапускается, и его соединения на мгновение обрываются.
 
 OpenVPN over Cloak, OpenVPN over ShadowSocks и ShadowSocks over Xray не поддерживаются: в текущих исходниках AmneziaVPN нет серверных скриптов для них.
@@ -66,10 +68,10 @@ curl -X PATCH https://panel.example/api/admin/servers/1/containers/amnezia-xray/
   -d '{"mobile_fingerprint": "ios", "fragment": {"length": "50-100"}}'
 ```
 
-- `mobile_fingerprint` — REALITY fingerprint мобильного профиля: `firefox` (по умолчанию) или `ios`;
+- `mobile_fingerprint` — REALITY fingerprint мобильного профиля: `chrome`, `firefox` (по умолчанию), `safari`, `ios`, `android`, `edge` или `random`; применяется ко всем профилям AmneziaVPN — мобильному JSON, ссылке `vless://` и plain JSON (блок «Конфиг для AmneziaWG / WireGuard»);
 - `fragment.length` / `fragment.interval` — диапазоны `от-до` (по умолчанию `100-200` / `10-20`; частый запасной вариант — `50-100`); `packets` остаётся `tlshello`;
-- `mihomo_fingerprint` — `chrome` (по умолчанию), `firefox`, `safari`, `ios`, `android`, `edge` или `random`;
-- `spider_x` — spider-путь REALITY, по умолчанию `""`.
+- `mihomo_fingerprint` — `chrome` (по умолчанию), `firefox`, `safari`, `ios`, `android`, `edge` или `random`; только для YAML-профиля mihomo (Clash);
+- `spider_x` — spider-путь REALITY, по умолчанию `""` (в ссылке `vless://` пустой путь передаётся как `/`).
 
 PATCH сливает переданные ключи с сохранёнными; явный `null` сбрасывает ключ к значению по умолчанию. GET по тому же пути возвращает сохранённые переопределения и итоговые значения. Опции хранятся в базе панели (`server_containers.render_options_json`), никогда не записываются в `server.json` и переживают синхронизации. Они применяются к конфигам, отрендеренным после изменения: скачайте и переимпортируйте их на устройствах. Отчёт инвариантов показывает действующие переопределения.
 

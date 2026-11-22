@@ -1,4 +1,4 @@
-import { Button, Card, Group, Input, SegmentedControl, Select, Stack, Text, TextInput } from "@mantine/core";
+import { Button, Card, Group, Select, Stack, Text, TextInput } from "@mantine/core";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../api/client";
@@ -8,7 +8,7 @@ import { ErrorAlert } from "./ErrorAlert";
 
 const XRAY = "amnezia-xray";
 const DEFAULTS = { fp: "firefox", length: "100-200", interval: "10-20", mihomo: "chrome", spider: "" };
-const MIHOMO_FINGERPRINTS = ["chrome", "firefox", "safari", "ios", "android", "edge", "random"];
+const FINGERPRINTS = ["chrome", "firefox", "safari", "ios", "android", "edge", "random"];
 // ASCII digits only, as the backend requires: Xray cannot parse Unicode digits.
 const RANGE = /^[0-9]{1,5}-[0-9]{1,5}$/;
 
@@ -67,7 +67,7 @@ export function XrayOptionsSection({ serverId }: { serverId: number }) {
 
   function changedBody(): XrayRenderOptionsPatch {
     const body: XrayRenderOptionsPatch = {};
-    if (form.fp !== base.fp) body.mobile_fingerprint = form.fp === DEFAULTS.fp ? null : (form.fp as "firefox" | "ios");
+    if (form.fp !== base.fp) body.mobile_fingerprint = form.fp === DEFAULTS.fp ? null : form.fp;
     const fragment: { length?: string | null; interval?: string | null } = {};
     if (form.length !== base.length) fragment.length = form.length === DEFAULTS.length ? null : form.length;
     if (form.interval !== base.interval) fragment.interval = form.interval === DEFAULTS.interval ? null : form.interval;
@@ -101,11 +101,9 @@ export function XrayOptionsSection({ serverId }: { serverId: number }) {
         </Text>
         <ErrorAlert error={save.error} />
         <Group grow align="flex-end">
-          <Input.Wrapper label={t("admin.xray_mobile_fp")} size="sm">
-            <SegmentedControl value={form.fp} onChange={(fp) => set({ fp })} data={["firefox", "ios"]}
-              disabled={save.isPending} aria-label={t("admin.xray_mobile_fp")} />
-          </Input.Wrapper>
-          <Select label={t("admin.xray_mihomo_fp")} data={MIHOMO_FINGERPRINTS} value={form.mihomo} allowDeselect={false}
+          <Select label={t("admin.xray_mobile_fp")} data={FINGERPRINTS} value={form.fp} allowDeselect={false}
+            onChange={(v) => set({ fp: v ?? DEFAULTS.fp })} disabled={save.isPending} />
+          <Select label={t("admin.xray_mihomo_fp")} data={FINGERPRINTS} value={form.mihomo} allowDeselect={false}
             onChange={(v) => set({ mihomo: v ?? DEFAULTS.mihomo })} disabled={save.isPending} />
         </Group>
         <Group grow>

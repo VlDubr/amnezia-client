@@ -12,6 +12,7 @@ const EXPORT = {
   native_filename: "nl-1.conf",
   files: [],
   qr_svg: '<svg xmlns="http://www.w3.org/2000/svg" data-testid="qr"></svg>',
+  qr_svgs: ['<svg xmlns="http://www.w3.org/2000/svg" data-testid="qr"></svg>'],
 };
 
 describe("ShareModal", () => {
@@ -60,6 +61,17 @@ describe("ShareModal", () => {
   it("explains when a config cannot be issued again", () => {
     renderUi(<ShareModal opened name="old" data={null} onClose={() => {}} />);
     expect(screen.getByText(/импортирован с сервера/)).toBeInTheDocument();
+  });
+
+  it("steps through the QR chunk series", async () => {
+    const a = '<svg xmlns="http://www.w3.org/2000/svg" data-testid="qr-a"></svg>';
+    const b = '<svg xmlns="http://www.w3.org/2000/svg" data-testid="qr-b"></svg>';
+    renderUi(<ShareModal opened name="Phone" data={{ ...EXPORT, qr_svg: a, qr_svgs: [a, b] }} onClose={() => {}} />);
+    expect(screen.getByTestId("qr-a")).toBeInTheDocument();
+    expect(screen.getByText(/QR 1 из 2/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "2" }));
+    expect(screen.getByTestId("qr-b")).toBeInTheDocument();
+    expect(screen.queryByTestId("qr-a")).not.toBeInTheDocument();
   });
 });
 
