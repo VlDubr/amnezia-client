@@ -1,5 +1,7 @@
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 from fastapi import FastAPI, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -27,6 +29,13 @@ def _body(code: str, message: str) -> dict:
     return {"code": code, "message": message}
 
 
+def sanitize_validation_errors(errors: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Keeps loc/type/msg only: pydantic's `input` and `ctx` echo the submitted body, which holds passwords
+    and private keys, and `url` points at documentation the admin does not need."""
+    return [{"loc": list(e.get("loc", ())), "type": str(e.get("type", "")), "msg": str(e.get("msg", ""))}
+            for e in errors]
+
+
 def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
     async def _api_error(_: Request, exc: ApiError):
@@ -40,4 +49,4 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def _validation_error(_: Request, exc: RequestValidationError):
         return JSONResponse(status_code=422, content={**_body("validation_error", "invalid request"),
-                                                      "details": jsonable_encoder(exc.errors())})
+                                                      "details": sanitize_validation_errors(exc.errors())})

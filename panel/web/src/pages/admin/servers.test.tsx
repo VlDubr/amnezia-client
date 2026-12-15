@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
-import type { ServerInfo } from "../../api/types";
+import type { HostKeyInspection, ServerInfo } from "../../api/types";
 import { adminSession, config, err } from "../../../test/fixtures";
 import { EMPTY_LOAD } from "../../../test/load";
 import { server } from "../../../test/msw";
@@ -17,6 +17,34 @@ function srv(over: Partial<ServerInfo> = {}): ServerInfo {
     containers: [{ container: "amnezia-awg2", title: "AmneziaWG", port: "55424" }],
     load: "medium", load_pct: 62, bandwidth_mbps: 1000, expected_clients: null, metrics_iface: null, ...over,
   };
+}
+
+function inspection(over: Partial<HostKeyInspection> = {}): HostKeyInspection {
+  return {
+    target: "server", host: "203.0.113.10", port: 22,
+    current_host_key: "ssh-ed25519 AAAA", current_fingerprint: "SHA256:old",
+    observed_host_key: "ssh-ed25519 BBBB", observed_fingerprint: "SHA256:new", changed: true, ...over,
+  };
+}
+
+/** Records which hop was inspected and what the acceptance was bound to. */
+function hostKeyMocks(data: HostKeyInspection) {
+  const targets: string[] = [];
+  const accepted: unknown[] = [];
+  server.use(
+    http.get("/api/admin/servers/10/host-key", ({ request }) => {
+      targets.push(new URL(request.url).searchParams.get("target") ?? "");
+      return HttpResponse.json(data);
+    }),
+    http.post("/api/admin/servers/10/host-key/accept", async ({ request }) => {
+      accepted.push(await request.json());
+      return HttpResponse.json(
+        { target: data.target, host_key: data.observed_host_key, fingerprint: data.observed_fingerprint, job_id: 8 },
+        { status: 202 },
+      );
+    }),
+  );
+  return { targets, accepted };
 }
 
 function jobs(sequence: string[]) {
@@ -126,6 +154,50 @@ describe("servers", () => {
     await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Добавить сервер" }));
     expect(await screen.findByText("Не удалось подключиться к серверу")).toBeInTheDocument();
   });
+
+  it("edits a server from its row and follows the queued sync job", async () => {
+    adminSession();
+    let body: unknown = null;
+    server.use(
+      http.get("/api/admin/servers", () => HttpResponse.json([srv()])),
+      http.patch("/api/admin/servers/10", async ({ request }) => {
+        body = await request.json();
+        // only a connection change makes the backend queue a reconcile job
+        return HttpResponse.json({ ...srv({ ssh_port: 2222 }), sync_job_id: 12 });
+      }),
+    );
+    jobs(["running", "done"]);
+    renderApp("/admin/servers");
+    expect(await screen.findByText("Действия")).toBeInTheDocument();
+    const row = (await screen.findByText("nl-1")).closest("tr")!;
+    await userEvent.click(within(row).getByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByLabelText(/Название/)).toHaveValue("nl-1");
+    expect(within(dialog).getByLabelText(/Адрес сервера/)).toHaveValue("203.0.113.10");
+    expect(within(dialog).getByLabelText(/SSH-пароль/)).toHaveValue("");
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeDisabled();
+    const port = within(dialog).getByLabelText(/SSH-порт/);
+    await userEvent.clear(port);
+    await userEvent.type(port, "2222");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(body).toEqual({ ssh_port: 2222 }));
+    expect(await screen.findByText("Готово", {}, { timeout: 4000 })).toBeInTheDocument();
+  });
+
+  it("blocks adding a jump host without credentials", async () => {
+    adminSession();
+    server.use(http.get("/api/admin/servers", () => HttpResponse.json([])));
+    renderApp("/admin/servers");
+    await userEvent.click(await screen.findByRole("button", { name: "Добавить сервер" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.type(within(dialog).getByLabelText(/Название/), "de-1");
+    await userEvent.type(within(dialog).getByLabelText(/Адрес сервера/), "31.76.54.100");
+    await userEvent.type(within(dialog).getByLabelText(/Jump: адрес/), "194.87.216.254");
+    expect(within(dialog).getByText(/Jump-хост новый или его адрес изменился/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Добавить сервер" })).toBeDisabled();
+    await userEvent.type(within(dialog).getByLabelText(/Jump: пароль/), "jpw");
+    expect(within(dialog).getByRole("button", { name: "Добавить сервер" })).toBeEnabled();
+  });
 });
 
 describe("server page", () => {
@@ -196,17 +268,23 @@ describe("server page", () => {
 
   it("offers to accept a changed host key", async () => {
     page(srv({ last_error: "host_key_mismatch: host key of h changed" }));
-    let accepted = false;
-    server.use(http.post("/api/admin/servers/10/host-key/accept", () => {
-      accepted = true;
-      return HttpResponse.json({ host_key: "ssh-ed25519 BBBB", job_id: 8 }, { status: 202 });
-    }));
+    const { targets, accepted } = hostKeyMocks(inspection());
     jobs(["done"]);
     renderApp("/admin/servers/10");
     expect(await screen.findByText(/Ключ хоста сервера изменился/)).toBeInTheDocument();
+    expect(screen.getByText("host_key_mismatch: host key of h changed")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Принять новый ключ" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Да" }));
-    await waitFor(() => expect(accepted).toBe(true));
+    // The alert only opens the review: the fingerprints are compared before anything is pinned.
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(/Запомненный отпечаток: SHA256:old/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Отпечаток сейчас: SHA256:new/)).toBeInTheDocument();
+    expect(within(dialog).getByText("203.0.113.10:22")).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Принять новый ключ" }));
+    await waitFor(() => expect(accepted).toEqual([{
+      target: "server", expected_host: "203.0.113.10", expected_port: 22, expected_fingerprint: "SHA256:new",
+    }]));
+    expect(targets).toEqual(["server"]);
+    expect(await screen.findByText("Готово", {}, { timeout: 4000 })).toBeInTheDocument();
   });
 
   it("asks before reinstalling an existing protocol", async () => {
@@ -342,27 +420,445 @@ describe("server page", () => {
   });
 
   it("edits the relay address and jump through PATCH", async () => {
-    page(srv({ client_host: "89.37.193.163", ssh_jump: { host: "194.87.216.254", port: 22, user: "root" } }));
+    const jump = { host: "194.87.216.254", port: 22, user: "root" };
+    page(srv({ client_host: "89.37.193.163", ssh_jump: jump }));
     const bodies: unknown[] = [];
     server.use(
       http.patch("/api/admin/servers/10", async ({ request }) => {
         bodies.push(await request.json());
-        return HttpResponse.json(srv({ client_host: "1.2.3.4" }));
+        return HttpResponse.json(srv({ client_host: "1.2.3.4", ssh_jump: jump }));
       }),
     );
     renderApp("/admin/servers/10");
     expect(await screen.findByText(/Адрес для клиентов \(relay\): 89.37.193.163/)).toBeInTheDocument();
     expect(screen.getByText(/SSH jump-хост: 194\.87\.216\.254:22 \(root\)/)).toBeInTheDocument();
-    await userEvent.click(screen.getAllByRole("button", { name: "Адрес для клиентов (relay)" })[0]);
+    await userEvent.click(screen.getByRole("button", { name: "Редактировать" }));
     const dialog = await screen.findByRole("dialog");
     const relay = within(dialog).getByLabelText(/Адрес для клиентов/);
+    expect(relay).toHaveValue("89.37.193.163");
     await userEvent.clear(relay);
     await userEvent.type(relay, "1.2.3.4");
+    expect(within(dialog).getByText(/Новый адрес попадёт только в новые конфиги/)).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
     await waitFor(() => expect(bodies[0]).toEqual({ client_host: "1.2.3.4" }));
     await userEvent.click(screen.getAllByRole("button", { name: "Убрать jump" })[0]);
     await userEvent.click(await screen.findByRole("button", { name: "Да" }));
     await waitFor(() => expect(bodies[1]).toEqual({ ssh_jump: null }));
+  });
+
+  it("prefills every parameter and sends only a changed name", async () => {
+    page(srv({ client_host: "89.37.193.163", ssh_jump: { host: "194.87.216.254", port: 22, user: "root" } }));
+    let body: unknown = null;
+    server.use(http.patch("/api/admin/servers/10", async ({ request }) => {
+      body = await request.json();
+      return HttpResponse.json(srv({ name: "nl-2" }));
+    }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByLabelText(/Название/)).toHaveValue("nl-1");
+    expect(within(dialog).getByLabelText(/Адрес сервера/)).toHaveValue("203.0.113.10");
+    expect(within(dialog).getByLabelText(/SSH-порт/)).toHaveValue("22");
+    expect(within(dialog).getByLabelText(/SSH-пользователь/)).toHaveValue("root");
+    // secrets are never returned by the API, so they start empty and mean "keep the stored one"
+    expect(within(dialog).getByLabelText(/SSH-пароль/)).toHaveValue("");
+    expect(within(dialog).getByLabelText(/Приватный SSH-ключ/)).toHaveValue("");
+    expect(within(dialog).getAllByText(/Пусто — текущий пароль или ключ останется/).length).toBeGreaterThan(0);
+    expect(within(dialog).getByLabelText(/Адрес для клиентов/)).toHaveValue("89.37.193.163");
+    expect(within(dialog).getByLabelText(/Jump: адрес/)).toHaveValue("194.87.216.254");
+    expect(within(dialog).getByLabelText(/Jump: порт/)).toHaveValue("22");
+    expect(within(dialog).getByLabelText(/Jump: пользователь/)).toHaveValue("root");
+    expect(within(dialog).getByLabelText("Доступен пользователям")).toBeChecked();
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeDisabled();
+    const name = within(dialog).getByLabelText(/Название/);
+    await userEvent.type(name, "-x");
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeEnabled();
+    await userEvent.clear(name);
+    await userEvent.type(name, "nl-1");
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeDisabled();  // back at the loaded value
+    await userEvent.clear(name);
+    await userEvent.type(name, "nl-2");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(body).toEqual({ name: "nl-2" }));
+  });
+
+  it("edits host, port, user and secrets, keeping password whitespace", async () => {
+    page(srv());
+    let body: unknown = null;
+    server.use(http.patch("/api/admin/servers/10", async ({ request }) => {
+      body = await request.json();
+      return HttpResponse.json({ ...srv({ host: "198.51.100.7", ssh_port: 2222, ssh_user: "admin" }), sync_job_id: 21 });
+    }));
+    jobs(["running", "done"]);
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    const host = within(dialog).getByLabelText(/Адрес сервера/);
+    await userEvent.clear(host);
+    await userEvent.type(host, "198.51.100.7");
+    // no relay address is set, so the new host would land in freshly issued configs
+    expect(within(dialog).getByText(/Адрес для клиентов не задан/)).toBeInTheDocument();
+    const relay = within(dialog).getByLabelText(/Адрес для клиентов/);
+    await userEvent.type(relay, "89.37.193.163");
+    expect(within(dialog).queryByText(/Адрес для клиентов не задан/)).not.toBeInTheDocument();
+    await userEvent.clear(relay);
+    const port = within(dialog).getByLabelText(/SSH-порт/);
+    await userEvent.clear(port);
+    await userEvent.type(port, "2222");
+    const user = within(dialog).getByLabelText(/SSH-пользователь/);
+    await userEvent.clear(user);
+    await userEvent.type(user, "admin");
+    await userEvent.type(within(dialog).getByLabelText(/SSH-пароль/), "  p w  ");
+    const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----";
+    await userEvent.type(within(dialog).getByLabelText(/Приватный SSH-ключ/), key);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(body).toEqual({
+      host: "198.51.100.7", ssh_port: 2222, ssh_user: "admin", ssh_password: "  p w  ", ssh_private_key: key,
+    }));
+    expect(await screen.findByText("Готово", {}, { timeout: 4000 })).toBeInTheDocument();
+  });
+
+  it("blocks saving while a required field or a port is empty", async () => {
+    page(srv());
+    const bodies: unknown[] = [];
+    server.use(http.patch("/api/admin/servers/10", async ({ request }) => {
+      bodies.push(await request.json());
+      return HttpResponse.json(srv());
+    }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    const port = within(dialog).getByLabelText(/SSH-порт/);
+    await userEvent.clear(port);
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeDisabled();
+    await userEvent.type(port, "2200");
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeEnabled();
+    await userEvent.clear(within(dialog).getByLabelText(/SSH-пользователь/));
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeDisabled();
+    expect(bodies).toEqual([]);
+  });
+
+  it("clears the relay address and disables availability from the edit modal", async () => {
+    page(srv({ client_host: "89.37.193.163" }));
+    let body: unknown = null;
+    server.use(http.patch("/api/admin/servers/10", async ({ request }) => {
+      body = await request.json();
+      return HttpResponse.json(srv({ client_host: null, enabled_for_users: false }));
+    }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.clear(within(dialog).getByLabelText(/Адрес для клиентов/));
+    await userEvent.click(within(dialog).getByLabelText("Доступен пользователям"));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(body).toEqual({ client_host: null, enabled_for_users: false }));
+  });
+
+  it("edits the jump port and user without re-entering its credentials", async () => {
+    page(srv({ ssh_jump: { host: "194.87.216.254", port: 22, user: "root" } }));
+    let body: unknown = null;
+    server.use(http.patch("/api/admin/servers/10", async ({ request }) => {
+      body = await request.json();
+      return HttpResponse.json(srv({ ssh_jump: { host: "194.87.216.254", port: 2200, user: "jump" } }));
+    }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByLabelText(/Jump: пароль/)).toHaveValue("");
+    expect(within(dialog).getByText(/Пусто — текущие пароль или ключ jump-хоста/)).toBeInTheDocument();
+    const port = within(dialog).getByLabelText(/Jump: порт/);
+    await userEvent.clear(port);
+    await userEvent.type(port, "2200");
+    const user = within(dialog).getByLabelText(/Jump: пользователь/);
+    await userEvent.clear(user);
+    await userEvent.type(user, "jump");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    // the stored jump secrets are reused, so they are omitted rather than sent blank
+    await waitFor(() => expect(body).toEqual({ ssh_jump: { host: "194.87.216.254", port: 2200, user: "jump" } }));
+  });
+
+  it("requires credentials when the jump address changes", async () => {
+    page(srv({ ssh_jump: { host: "194.87.216.254", port: 22, user: "root" } }));
+    let body: unknown = null;
+    server.use(http.patch("/api/admin/servers/10", async ({ request }) => {
+      body = await request.json();
+      return HttpResponse.json(srv({ ssh_jump: { host: "198.51.100.9", port: 22, user: "root" } }));
+    }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    const host = within(dialog).getByLabelText(/Jump: адрес/);
+    await userEvent.clear(host);
+    await userEvent.type(host, "198.51.100.9");
+    expect(within(dialog).getByText(/Jump-хост новый или его адрес изменился/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeDisabled();
+    await userEvent.type(within(dialog).getByLabelText(/Jump: пароль/), "jpw");
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeEnabled();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(body).toEqual({ ssh_jump: { host: "198.51.100.9", port: 22, user: "root", password: "jpw" } }));
+  });
+
+  it("refuses to drop the jump by clearing its address", async () => {
+    page(srv({ ssh_jump: { host: "194.87.216.254", port: 22, user: "root" } }));
+    const bodies: unknown[] = [];
+    server.use(http.patch("/api/admin/servers/10", async ({ request }) => {
+      bodies.push(await request.json());
+      return HttpResponse.json(srv());
+    }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.clear(within(dialog).getByLabelText(/Jump: адрес/));
+    expect(within(dialog).getByText(/Укажите адрес jump-хоста или нажмите «Убрать jump»/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeDisabled();
+    expect(bodies).toEqual([]);  // an accidental clear must never send ssh_jump: null
+  });
+
+  it("removes the jump explicitly and can undo that choice", async () => {
+    page(srv({ ssh_jump: { host: "194.87.216.254", port: 22, user: "root" } }));
+    let body: unknown = null;
+    server.use(http.patch("/api/admin/servers/10", async ({ request }) => {
+      body = await request.json();
+      return HttpResponse.json({ ...srv(), sync_job_id: 30 });
+    }));
+    jobs(["done"]);
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Убрать jump" }));
+    expect(within(dialog).getByText(/jump-хост будет удалён/)).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText(/Jump: порт/)).not.toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Отмена" }));
+    expect(within(dialog).getByLabelText(/Jump: адрес/)).toHaveValue("194.87.216.254");
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeDisabled();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Убрать jump" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(body).toEqual({ ssh_jump: null }));
+    expect(await screen.findByText("Готово", {}, { timeout: 4000 })).toBeInTheDocument();
+  });
+
+  it("reopens the edit form from the loaded server without a stale error", async () => {
+    page(srv());
+    server.use(http.patch("/api/admin/servers/10", () => err(502, "server_unreachable")));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    let dialog = await screen.findByRole("dialog");
+    const name = within(dialog).getByLabelText(/Название/);
+    await userEvent.clear(name);
+    await userEvent.type(name, "draft");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    expect(await within(dialog).findByText(/Не удалось подключиться к серверу/)).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: "Редактировать" }));
+    dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByLabelText(/Название/)).toHaveValue("nl-1");
+    expect(within(dialog).queryByText(/Не удалось подключиться к серверу/)).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeDisabled();
+  });
+
+  it("keeps unsaved edits when the server data refreshes underneath", async () => {
+    page(srv());
+    let body: unknown = null;
+    const { queryClient } = renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.type(within(dialog).getByLabelText(/SSH-пароль/), "  secret  ");
+    // another admin's change lands while the form is open: a new object for the same server
+    server.use(
+      http.get("/api/admin/servers/10", () => HttpResponse.json(srv({ name: "renamed", load_pct: 91 }))),
+      http.patch("/api/admin/servers/10", async ({ request }) => {
+        body = await request.json();
+        return HttpResponse.json(srv({ name: "renamed" }));
+      }),
+    );
+    void queryClient.invalidateQueries({ queryKey: ["admin", "server", 10] });
+    expect(await screen.findByRole("heading", { name: "renamed" })).toBeInTheDocument();
+    expect(within(dialog).getByLabelText(/SSH-пароль/)).toHaveValue("  secret  ");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    // saving sends only what this admin actually changed, never overwriting the other admin's rename
+    await waitFor(() => expect(body).toEqual({ ssh_password: "  secret  " }));
+  });
+
+  it("treats jump address case differences as the same jump host", async () => {
+    page(srv({ ssh_jump: { host: "jump.example.com", port: 22, user: "root" } }));
+    let body: unknown = null;
+    server.use(http.patch("/api/admin/servers/10", async ({ request }) => {
+      body = await request.json();
+      return HttpResponse.json(srv({ ssh_jump: { host: "Jump.Example.COM", port: 22, user: "root" } }));
+    }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    const host = within(dialog).getByLabelText(/Jump: адрес/);
+    await userEvent.clear(host);
+    await userEvent.type(host, "Jump.Example.COM");
+    expect(within(dialog).queryByText(/Jump-хост новый или его адрес изменился/)).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Сохранить" })).toBeEnabled();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(body).toEqual({ ssh_jump: { host: "Jump.Example.COM", port: 22, user: "root" } }));
+  });
+
+  it("reports a jump rejected by the backend and an unparsable key", async () => {
+    page(srv());
+    server.use(http.patch("/api/admin/servers/10", () => err(422, "ssh_jump_credentials_required")));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Редактировать" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.type(within(dialog).getByLabelText(/Jump: адрес/), "198.51.100.9");
+    await userEvent.type(within(dialog).getByLabelText(/Jump: пароль/), "jpw");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    expect(await within(dialog).findByText(/Для нового jump-хоста укажите пароль или приватный ключ/)).toBeInTheDocument();
+    server.use(http.patch("/api/admin/servers/10", () => err(422, "invalid_ssh_key")));
+    await userEvent.type(within(dialog).getByLabelText(/Приватный SSH-ключ/), "not a key");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    expect(await within(dialog).findByText(/Не удалось разобрать приватный SSH-ключ/)).toBeInTheDocument();
+  });
+
+  it("checks and accepts the server host key without a stored error", async () => {
+    page(srv());
+    const { targets, accepted } = hostKeyMocks(inspection());
+    jobs(["done"]);
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Проверить ключ хоста" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText("Проверка ключа хоста сервера")).toBeInTheDocument();
+    expect(within(dialog).getByText("203.0.113.10:22")).toBeInTheDocument();
+    expect(within(dialog).getByText(/Запомненный отпечаток: SHA256:old/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Отпечаток сейчас: SHA256:new/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Ключ хоста сервера отличается от запомненного/)).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Принять новый ключ" }));
+    await waitFor(() => expect(accepted).toEqual([{
+      target: "server", expected_host: "203.0.113.10", expected_port: 22, expected_fingerprint: "SHA256:new",
+    }]));
+    expect(targets).toEqual(["server"]);
+    expect(await screen.findByText("Готово", {}, { timeout: 4000 })).toBeInTheDocument();
+  });
+
+  it("checks and accepts the jump host key independently", async () => {
+    page(srv({ ssh_jump: { host: "194.87.216.254", port: 22, user: "root" } }));
+    const { targets, accepted } = hostKeyMocks(inspection({
+      target: "jump", host: "194.87.216.254", port: 2200,
+      current_fingerprint: "SHA256:jump-old", observed_fingerprint: "SHA256:jump-new",
+    }));
+    jobs(["done"]);
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Проверить ключ jump-хоста" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText("Проверка ключа jump-хоста")).toBeInTheDocument();
+    expect(within(dialog).getByText("194.87.216.254:2200")).toBeInTheDocument();
+    expect(within(dialog).getByText(/Запомненный отпечаток: SHA256:jump-old/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Ключ jump-хоста отличается от запомненного/)).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Принять новый ключ" }));
+    await waitFor(() => expect(accepted).toEqual([{
+      target: "jump", expected_host: "194.87.216.254", expected_port: 2200, expected_fingerprint: "SHA256:jump-new",
+    }]));
+    expect(targets).toEqual(["jump"]);
+  });
+
+  it("offers the jump check from the host key alert", async () => {
+    page(srv({ last_error: "host_key_mismatch: jump key changed", ssh_jump: { host: "194.87.216.254", port: 22, user: "root" } }));
+    const { targets } = hostKeyMocks(inspection({ target: "jump", host: "194.87.216.254" }));
+    renderApp("/admin/servers/10");
+    expect(await screen.findByText(/Ключ хоста сервера изменился/)).toBeInTheDocument();
+    await userEvent.click(screen.getAllByRole("button", { name: "Проверить ключ jump-хоста" })[0]);
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText("Проверка ключа jump-хоста")).toBeInTheDocument();
+    expect(targets).toEqual(["jump"]);
+  });
+
+  it("shows a matching host key with nothing to accept", async () => {
+    page(srv());
+    hostKeyMocks(inspection({ changed: false, observed_host_key: "ssh-ed25519 AAAA", observed_fingerprint: "SHA256:old" }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Проверить ключ хоста" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(/Ключ хоста совпадает с запомненным/)).toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Принять новый ключ" })).not.toBeInTheDocument();
+  });
+
+  it("offers acceptance for a host key that was never pinned", async () => {
+    page(srv({ host_key: null }));
+    hostKeyMocks(inspection({ current_host_key: null, current_fingerprint: null, changed: false }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Проверить ключ хоста" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(/Запомненный отпечаток: —/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Принять новый ключ" })).toBeInTheDocument();
+  });
+
+  it("re-inspects the hop on demand", async () => {
+    page(srv());
+    let calls = 0;
+    server.use(http.get("/api/admin/servers/10/host-key", () => {
+      calls += 1;
+      return HttpResponse.json(calls === 1
+        ? inspection({ changed: false, observed_host_key: "ssh-ed25519 AAAA", observed_fingerprint: "SHA256:old" })
+        : inspection());
+    }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Проверить ключ хоста" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(/Ключ хоста совпадает с запомненным/)).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Обновить" }));
+    expect(await within(dialog).findByRole("button", { name: "Принять новый ключ" })).toBeInTheDocument();
+    expect(calls).toBe(2);
+  });
+
+  it("inspects again every time the review is opened", async () => {
+    page(srv());
+    let calls = 0;
+    server.use(http.get("/api/admin/servers/10/host-key", () => {
+      calls += 1;
+      return HttpResponse.json(inspection());
+    }));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Проверить ключ хоста" }));
+    let dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(/Отпечаток сейчас: SHA256:new/)).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: "Проверить ключ хоста" }));
+    dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(/Отпечаток сейчас: SHA256:new/)).toBeInTheDocument();
+    await waitFor(() => expect(calls).toBe(2));  // a cached look could already be stale
+  });
+
+  it("reports a jump host key mismatch while inspecting the server", async () => {
+    page(srv({ ssh_jump: { host: "194.87.216.254", port: 22, user: "root" } }));
+    server.use(http.get("/api/admin/servers/10/host-key", () => err(409, "jump_host_key_mismatch")));
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Проверить ключ хоста" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(/Ключ jump-хоста изменился/)).toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Принять новый ключ" })).not.toBeInTheDocument();
+  });
+
+  it("refuses a key that changed again since the inspection", async () => {
+    page(srv());
+    server.use(
+      http.get("/api/admin/servers/10/host-key", () => HttpResponse.json(inspection())),
+      http.post("/api/admin/servers/10/host-key/accept", () => err(409, "host_key_changed_again")),
+    );
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Проверить ключ хоста" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(await within(dialog).findByRole("button", { name: "Принять новый ключ" }));
+    expect(await within(dialog).findByText(/Ключ хоста снова изменился/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Отпечаток сейчас: SHA256:new/)).toBeInTheDocument();
+  });
+
+  it("reports a jump removed by another admin while its key was being accepted", async () => {
+    page(srv({ ssh_jump: { host: "194.87.216.254", port: 22, user: "root" } }));
+    server.use(
+      http.get("/api/admin/servers/10/host-key", () => HttpResponse.json(inspection({ target: "jump", host: "194.87.216.254" }))),
+      http.post("/api/admin/servers/10/host-key/accept", () => err(422, "no_ssh_jump")),
+    );
+    renderApp("/admin/servers/10");
+    await userEvent.click(await screen.findByRole("button", { name: "Проверить ключ jump-хоста" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(await within(dialog).findByRole("button", { name: "Принять новый ключ" }));
+    expect(await within(dialog).findByText(/У сервера не задан jump-хост/)).toBeInTheDocument();
   });
 
   it("removes the server from the panel", async () => {

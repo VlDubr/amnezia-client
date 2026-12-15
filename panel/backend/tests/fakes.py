@@ -4,6 +4,8 @@ import re
 
 from app.ssh.conn import RemoteError, RunResult
 
+DEFAULT_HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey"
+
 
 class FakeRemote:
     """Emulates the subset of Remote used by drivers: container files, `wg show dump`, `syncconf`."""
@@ -19,6 +21,11 @@ class FakeRemote:
         self.fail_on: str | None = None  # fail container commands that contain this text
         self.hooks: list = []  # callables (container, script) run for every container command
         self.host_outputs: dict[str, str] = {}  # command substring -> stdout for host commands (run)
+        self.host_keys: dict[tuple[str, int], str] = {}  # (host, port) -> key the endpoint answers with
+        self.host_key_calls: list[tuple[str, int, object]] = []  # every (host, port, jump) the app asked for
+
+    def host_key_for(self, host: str, port: int) -> str:
+        return self.host_keys.get((host, port), DEFAULT_HOST_KEY)
 
     def _check(self):
         if self.fail_with:

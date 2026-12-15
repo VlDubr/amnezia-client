@@ -1,6 +1,8 @@
 """SSH access to VPN servers; commands mirror the Qt client's SshSession (sudo docker exec ...)."""
 
 import asyncio
+import base64
+import hashlib
 import shlex
 import uuid
 from collections.abc import AsyncIterator
@@ -36,6 +38,33 @@ class RemoteError(Exception):
 
 class HostKeyMismatch(RemoteError):
     pass
+
+
+def host_key_fingerprint(host_key: str | None) -> str | None:
+    """The OpenSSH `SHA256:` fingerprint of a pinned key line. A line whose second field is not valid base64
+    is hashed as text, so legacy or synthetic pins still get a stable identifier to compare against."""
+    if host_key is None or not host_key.strip():
+        return None
+    line = host_key.strip()
+    parts = line.split()
+    raw: bytes | None = None
+    if len(parts) >= 2:
+        blob = parts[1]
+        try:
+            raw = base64.b64decode(blob + "=" * (-len(blob) % 4), validate=True)
+        except ValueError:  # binascii.Error is a ValueError
+            raw = None
+    digest = hashlib.sha256(raw if raw is not None else line.encode("utf-8")).digest()
+    return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+
+
+def validate_private_key(key: str) -> None:
+    """Raises ValueError when the key cannot be used as-is (malformed, or encrypted with a passphrase).
+    The message is constant: neither it nor the chained cause may carry the submitted key material."""
+    try:
+        asyncssh.import_private_key(key)
+    except (ValueError, asyncssh.KeyImportError, asyncssh.Error, TypeError):
+        raise ValueError("invalid or passphrase-protected SSH private key") from None
 
 
 async def fetch_host_key(host: str, port: int, jump: SshTarget | None = None) -> str:

@@ -141,7 +141,8 @@ def fake_remote(app):
 
     async def fetch_host_key(host, port, jump=None):
         remote._check()
-        return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey"
+        remote.host_key_calls.append((host, port, jump))
+        return remote.host_key_for(host, port)
 
     app.state.fetch_host_key = fetch_host_key
     return remote

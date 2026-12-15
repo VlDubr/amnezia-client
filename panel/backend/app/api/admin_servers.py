@@ -1,6 +1,8 @@
+import asyncio
 import json
+from contextlib import AsyncExitStack
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
@@ -16,14 +18,46 @@ from app.domain.metrics import IFACE_RE
 from app.drivers.base import get_driver, installable_containers, supported_containers
 from app.drivers.xray import XrayRenderOptions
 from app.errors import ApiError
+from app.jobs.locks import server_lock
 from app.jobs.queue import enqueue
 from app.security.secretbox import SecretBox
 from app.services import load_summary
-from app.services.servers import jump_target, seal_jump_secret, seal_ssh_secret
+from app.services.servers import (
+    clean_host,
+    clean_user,
+    has_control_chars,
+    jump_target,
+    normalize_host,
+    resolve_jump_patch,
+    seal_jump_secret,
+    seal_ssh_secret,
+)
 from app.services.sync import enqueue_server_sync
-from app.ssh.conn import RemoteError, SshTarget
+from app.ssh.conn import HostKeyMismatch, RemoteError, SshTarget, host_key_fingerprint, validate_private_key
 
 router = APIRouter(prefix="/api/admin/servers", tags=["admin"])
+
+LOCK_TIMEOUT_S = 45
+
+
+def _clean_name_value(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("name must not be empty")
+    if len(v) > 128:
+        raise ValueError("name must be at most 128 characters")
+    if has_control_chars(v):
+        raise ValueError("name must not contain control characters")
+    return v
+
+
+def _validate_key(key: str | None) -> None:
+    if not key:
+        return
+    try:
+        validate_private_key(key)
+    except ValueError:
+        raise ApiError(422, "invalid_ssh_key", "invalid or passphrase-protected SSH private key") from None
 
 
 class JumpIn(BaseModel):
@@ -34,11 +68,40 @@ class JumpIn(BaseModel):
     password: str | None = None
     private_key: str | None = None
 
+    @field_validator("host")
+    @classmethod
+    def _clean_host(cls, v: str) -> str:
+        return clean_host(v)
+
+    @field_validator("user")
+    @classmethod
+    def _clean_user(cls, v: str) -> str:
+        return clean_user(v)
+
     @model_validator(mode="after")
     def _credential_required(self) -> "JumpIn":
         if not self.password and not self.private_key:
             raise ValueError("give a jump password or a private key")
         return self
+
+
+class JumpPatch(BaseModel):
+    """A partial jump edit: an absent field keeps the stored value, an explicit null is rejected."""
+    host: str | None = Field(default=None, min_length=1, max_length=255)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    user: str | None = Field(default=None, min_length=1, max_length=64)
+    password: str | None = None
+    private_key: str | None = None
+
+    @field_validator("host")
+    @classmethod
+    def _clean_host(cls, v: str | None) -> str | None:
+        return None if v is None else clean_host(v)
+
+    @field_validator("user")
+    @classmethod
+    def _clean_user(cls, v: str | None) -> str | None:
+        return None if v is None else clean_user(v)
 
 
 class ServerIn(BaseModel):
@@ -53,24 +116,33 @@ class ServerIn(BaseModel):
     client_host: str | None = Field(default=None, max_length=255)
     ssh_jump: JumpIn | None = None
 
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str) -> str:
+        return _clean_name_value(v)
+
+    @field_validator("host")
+    @classmethod
+    def _clean_host(cls, v: str) -> str:
+        return clean_host(v)
+
+    @field_validator("ssh_user")
+    @classmethod
+    def _clean_user(cls, v: str) -> str:
+        return clean_user(v)
+
     @field_validator("client_host")
     @classmethod
     def _clean_client_host(cls, v: str | None) -> str | None:
-        if v is None:
-            return None
-        v = v.strip()
-        if not v:
-            return None
-        if any(c.isspace() or c in "/@#?\\\"'<>|" for c in v):
-            raise ValueError("client_host must be a bare hostname or IP")
-        return v
+        return clean_host(v, allow_empty=True) if v is not None else None
 
 
 class ServerPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
+    host: str | None = Field(default=None, min_length=1, max_length=255)
     enabled_for_users: bool | None = None
     ssh_port: int | None = Field(default=None, ge=1, le=65535)
-    ssh_user: str | None = None
+    ssh_user: str | None = Field(default=None, min_length=1, max_length=64)
     ssh_password: str | None = None
     ssh_private_key: str | None = None
     # Load capacities: an explicit null clears the value, an absent field leaves it.
@@ -78,19 +150,35 @@ class ServerPatch(BaseModel):
     expected_clients: int | None = Field(default=None, ge=1, le=100_000)
     metrics_iface: str | None = Field(default=None, pattern=IFACE_RE.pattern)
     client_host: str | None = Field(default=None, max_length=255)  # an explicit null falls back to host
-    ssh_jump: JumpIn | None = None  # an explicit null removes the jump host
+    ssh_jump: JumpPatch | None = None  # an explicit null removes the jump host
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_name_value(v)
+
+    @field_validator("host")
+    @classmethod
+    def _clean_host(cls, v: str | None) -> str | None:
+        return None if v is None else clean_host(v)
+
+    @field_validator("ssh_user")
+    @classmethod
+    def _clean_user(cls, v: str | None) -> str | None:
+        return None if v is None else clean_user(v)
 
     @field_validator("client_host")
     @classmethod
     def _clean_client_host(cls, v: str | None) -> str | None:
-        if v is None:
-            return None
-        v = v.strip()
-        if not v:
-            return None
-        if any(c.isspace() or c in "/@#?\\\"'<>|" for c in v):
-            raise ValueError("client_host must be a bare hostname or IP")
-        return v
+        return clean_host(v, allow_empty=True) if v is not None else None
+
+
+class HostKeyAcceptIn(BaseModel):
+    """What the admin saw when they decided to trust the key; a mismatch means the endpoint moved again."""
+    target: Literal["server", "jump"] = "server"
+    expected_host: str | None = Field(default=None, max_length=255)
+    expected_port: int | None = Field(default=None, ge=1, le=65535)
+    expected_fingerprint: str | None = Field(default=None, max_length=128)
 
 
 class ContainerIn(BaseModel):
@@ -155,18 +243,21 @@ async def _get(db: AsyncSession, server_id: int) -> Server:
 async def _fetch_host_key(request: Request, host: str, port: int, jump: SshTarget | None = None) -> str:
     try:
         return await request.app.state.fetch_host_key(host, port, jump=jump)
+    except HostKeyMismatch as e:  # a RemoteError, but a changed pin is a decision for the admin, not a 502
+        raise ApiError(409, "jump_host_key_mismatch", str(e)) from e
     except RemoteError as e:
         raise ApiError(502, "server_unreachable", str(e)) from e
 
 
 def _jump_sealed(box: SecretBox, jump: JumpIn, host_key: str | None) -> str:
     return seal_jump_secret(box, {"host": jump.host, "port": jump.port, "user": jump.user,
-                                  "password": jump.password, "private_key": jump.private_key, "host_key": host_key})
+                                  "password": jump.password or None, "private_key": jump.private_key or None,
+                                  "host_key": host_key})
 
 
 def _jump_target_of(jump: JumpIn, host_key: str | None) -> SshTarget:
-    return SshTarget(host=jump.host, port=jump.port, user=jump.user, password=jump.password,
-                     private_key=jump.private_key, host_key=host_key)
+    return SshTarget(host=jump.host, port=jump.port, user=jump.user, password=jump.password or None,
+                     private_key=jump.private_key or None, host_key=host_key)
 
 
 def _accepted(body: dict) -> JSONResponse:
@@ -177,6 +268,9 @@ def _accepted(body: dict) -> JSONResponse:
 async def add_server(body: ServerIn, request: Request, admin: AdminDep, db: Db, box: SecretBoxDep):
     if not body.ssh_password and not body.ssh_private_key:
         raise ApiError(422, "ssh_credentials_required", "give an SSH password or a private key")
+    _validate_key(body.ssh_private_key)
+    if body.ssh_jump:
+        _validate_key(body.ssh_jump.private_key)
     jump_host_key: str | None = None
     jump: SshTarget | None = None
     if body.ssh_jump:
@@ -184,8 +278,8 @@ async def add_server(body: ServerIn, request: Request, admin: AdminDep, db: Db, 
         jump = _jump_target_of(body.ssh_jump, jump_host_key)
     host_key = await _fetch_host_key(request, body.host, body.ssh_port, jump=jump)
     server = Server(name=body.name, host=body.host, ssh_port=body.ssh_port, ssh_user=body.ssh_user,
-                    ssh_secret_enc=seal_ssh_secret(box, body.ssh_password, body.ssh_private_key), host_key=host_key,
-                    client_host=body.client_host,
+                    ssh_secret_enc=seal_ssh_secret(box, body.ssh_password or None, body.ssh_private_key or None),
+                    host_key=host_key, client_host=body.client_host,
                     ssh_jump_enc=_jump_sealed(box, body.ssh_jump, jump_host_key) if body.ssh_jump else None,
                     enabled_for_users=body.enabled_for_users)
     db.add(server)
@@ -255,34 +349,78 @@ async def server_load(server_id: int, _: AdminDep, db: Db, clock: ClockDep,
 @router.patch("/{server_id}")
 async def patch_server(server_id: int, body: ServerPatch, request: Request, admin: AdminDep, db: Db,
                        box: SecretBoxDep, clock: ClockDep) -> dict:
-    server = await _get(db, server_id)
+    _validate_key(body.ssh_private_key)
     changes = body.model_dump(exclude_unset=True)
-    for field in ("name", "enabled_for_users", "ssh_port", "ssh_user"):
-        if changes.get(field) is not None:
-            setattr(server, field, changes[field])
-    for field in ("bandwidth_mbps", "expected_clients", "metrics_iface", "client_host"):
-        if field in changes:  # an explicit null clears
-            setattr(server, field, changes[field])
-    if body.ssh_password or body.ssh_private_key:
-        server.ssh_secret_enc = seal_ssh_secret(box, body.ssh_password, body.ssh_private_key)
-    if "ssh_jump" in changes:
-        if body.ssh_jump is None:
-            server.ssh_jump_enc = None
-        else:
-            jump_host_key = await _fetch_host_key(request, body.ssh_jump.host, body.ssh_jump.port)
-            jump = _jump_target_of(body.ssh_jump, jump_host_key)
-            server.ssh_jump_enc = _jump_sealed(box, body.ssh_jump, jump_host_key)
-            # Pin the server key through the new tunnel only when it is not pinned yet; a changed key
-            # must go through the explicit host-key/accept flow, not be silently re-pinned by a PATCH.
-            if server.host_key is None:
-                server.host_key = await _fetch_host_key(request, server.host, server.ssh_port, jump=jump)
-    audit(db, admin.actor, "server_update", f"server:{server.id}",
-          fields=sorted(k for k in changes
-                        if not k.startswith("ssh_password") and k not in ("ssh_private_key", "ssh_jump")),
-          **({"ssh_jump": {"host": body.ssh_jump.host, "port": body.ssh_jump.port, "user": body.ssh_jump.user}}
-             if body.ssh_jump else {}))
-    await db.commit()
-    return await server_out(db, server, box, await _level(db, server, clock.now()))
+    new_server_creds = bool(body.ssh_password or body.ssh_private_key)
+    connection_changed = (any(changes.get(k) is not None for k in ("host", "ssh_port", "ssh_user"))
+                          or new_server_creds or "ssh_jump" in changes)
+    sync_job = None
+    try:
+        async with AsyncExitStack() as stack:
+            if connection_changed:
+                await stack.enter_async_context(asyncio.timeout(LOCK_TIMEOUT_S))
+                await stack.enter_async_context(server_lock(request.app.state.sessionmaker, server_id))
+                # Read the row again under the lock: a sync may have changed it while we waited.
+                server = await db.get(Server, server_id, populate_existing=True)
+                if server is None:
+                    raise ApiError(404, "not_found", "server not found")
+            else:
+                server = await _get(db, server_id)
+
+            # Every remote fact is resolved before the ORM object is touched, so a failed fetch or a rejected
+            # jump edit leaves the stored server exactly as it was.
+            jump_data: dict | None = None
+            jump_creds_changed = False
+            new_jump: SshTarget | None = None
+            if "ssh_jump" in changes and body.ssh_jump is not None:
+                existing = json.loads(box.decrypt(server.ssh_jump_enc)) if server.ssh_jump_enc else None
+                jump_data, jump_creds_changed = await resolve_jump_patch(
+                    existing, body.ssh_jump.model_dump(exclude_unset=True),
+                    lambda h, p: _fetch_host_key(request, h, p))
+                new_jump = SshTarget(host=jump_data["host"], port=jump_data["port"], user=jump_data["user"],
+                                     password=jump_data["password"], private_key=jump_data["private_key"],
+                                     host_key=jump_data["host_key"])
+            host = changes.get("host") or server.host
+            port = changes.get("ssh_port") or server.ssh_port
+            jump = new_jump if "ssh_jump" in changes else jump_target(server, box)
+            pinned = server.host_key
+            if connection_changed and pinned is None:
+                # A changed key goes through host-key/accept, it is never silently re-pinned by a PATCH.
+                pinned = await _fetch_host_key(request, host, port, jump=jump)
+
+            for field in ("name", "host", "enabled_for_users", "ssh_port", "ssh_user"):
+                if changes.get(field) is not None:
+                    setattr(server, field, changes[field])
+            for field in ("bandwidth_mbps", "expected_clients", "metrics_iface", "client_host"):
+                if field in changes:  # an explicit null clears
+                    setattr(server, field, changes[field])
+            if new_server_creds:
+                server.ssh_secret_enc = seal_ssh_secret(box, body.ssh_password or None, body.ssh_private_key or None)
+            if "ssh_jump" in changes:
+                server.ssh_jump_enc = seal_jump_secret(box, jump_data) if jump_data is not None else None
+            server.host_key = pinned
+
+            fields = [k for k in changes if k not in ("ssh_password", "ssh_private_key", "ssh_jump")]
+            if new_server_creds:
+                fields.append("ssh_credentials")
+            if "ssh_jump" in changes and jump_creds_changed:
+                fields.append("ssh_jump_credentials")
+            details: dict[str, Any] = {"fields": sorted(fields)}
+            if "ssh_jump" in changes:
+                details["ssh_jump"] = ({"host": jump_data["host"], "port": jump_data["port"],
+                                        "user": jump_data["user"]} if jump_data is not None else None)
+            audit(db, admin.actor, "server_update", f"server:{server.id}", **details)
+            if connection_changed:
+                sync_job = await enqueue_server_sync(db, server.id)
+            await db.commit()  # still under the lock, so no sync sees a half-applied edit
+    except TimeoutError as e:  # the lock wait or an SSH fetch outlived the budget; the session rolls back
+        raise ApiError(409, "conflict", "server is busy, try again") from e
+    if connection_changed:
+        request.app.state.sampler.kick(server.id)
+    out = await server_out(db, server, box, await _level(db, server, clock.now()))
+    if sync_job is not None:
+        out["sync_job_id"] = sync_job.id
+    return out
 
 
 @router.delete("/{server_id}", status_code=204)
@@ -302,16 +440,66 @@ async def sync_server(server_id: int, admin: AdminDep, db: Db):
     return _accepted({"job_id": job.id})
 
 
+@router.get("/{server_id}/host-key")
+async def inspect_host_key(server_id: int, request: Request, _: AdminDep, db: Db, box: SecretBoxDep,
+                           target: Literal["server", "jump"] = "server") -> dict:
+    """Read-only: shows the pinned key next to the one the endpoint answers with right now. Nothing is
+    re-pinned here, and no credential is sent to the jump — only its host key is read."""
+    server = await _get(db, server_id)
+    if target == "jump":
+        if not server.ssh_jump_enc:
+            raise ApiError(422, "no_ssh_jump", "the server has no SSH jump host")
+        jump = json.loads(box.decrypt(server.ssh_jump_enc))
+        host, port, current = jump.get("host") or "", jump.get("port") or 22, jump.get("host_key")
+        observed = await _fetch_host_key(request, host, port)
+    else:
+        host, port, current = server.host, server.ssh_port, server.host_key
+        observed = await _fetch_host_key(request, host, port, jump=jump_target(server, box))
+    return {"target": target, "host": host, "port": port, "current_host_key": current,
+            "current_fingerprint": host_key_fingerprint(current), "observed_host_key": observed,
+            "observed_fingerprint": host_key_fingerprint(observed), "changed": observed != current}
+
+
 @router.post("/{server_id}/host-key/accept", status_code=202)
 async def accept_host_key(server_id: int, request: Request, admin: AdminDep, db: Db, box: SecretBoxDep,
-                          clock: ClockDep):
-    server = await _get(db, server_id)
-    server.host_key = await _fetch_host_key(request, server.host, server.ssh_port, jump=jump_target(server, box))
-    server.last_error = None
-    job = await enqueue_server_sync(db, server_id)
-    audit(db, admin.actor, "server_host_key_accept", f"server:{server_id}", host_key=server.host_key)
-    await db.commit()
-    return _accepted({"host_key": server.host_key, "job_id": job.id})
+                          body: HostKeyAcceptIn | None = None):
+    req = body or HostKeyAcceptIn()  # an empty body keeps the original "trust the server key" behaviour
+    try:
+        async with asyncio.timeout(LOCK_TIMEOUT_S), server_lock(request.app.state.sessionmaker, server_id):
+            server = await db.get(Server, server_id, populate_existing=True)
+            if server is None:
+                raise ApiError(404, "not_found", "server not found")
+            if req.target == "jump":
+                if not server.ssh_jump_enc:
+                    raise ApiError(422, "no_ssh_jump", "the server has no SSH jump host")
+                jump_data = json.loads(box.decrypt(server.ssh_jump_enc))
+                host, port = jump_data.get("host") or "", jump_data.get("port") or 22
+                jump = None  # the jump is reached directly, so its own pin is not consulted
+            else:
+                host, port = server.host, server.ssh_port
+                jump_data = None
+                jump = jump_target(server, box)  # the existing tunnel: accepting must not re-pin the jump
+            if req.expected_host is not None and normalize_host(req.expected_host) != normalize_host(host):
+                raise ApiError(409, "conflict", "the endpoint changed since the key was shown, reload it")
+            if req.expected_port is not None and req.expected_port != port:
+                raise ApiError(409, "conflict", "the endpoint changed since the key was shown, reload it")
+            observed = await _fetch_host_key(request, host, port, jump=jump)
+            fingerprint = host_key_fingerprint(observed)
+            if req.expected_fingerprint is not None and req.expected_fingerprint != fingerprint:
+                raise ApiError(409, "host_key_changed_again", "the host key changed again, reload it")
+            if jump_data is not None:
+                jump_data["host_key"] = observed  # only the pin changes; the jump credentials stay sealed
+                server.ssh_jump_enc = seal_jump_secret(box, jump_data)
+            else:
+                server.host_key = observed
+            server.last_error = None
+            job = await enqueue_server_sync(db, server_id)
+            audit(db, admin.actor, "server_host_key_accept", f"server:{server_id}", target=req.target, host=host,
+                  port=port, host_key=observed, fingerprint=fingerprint)
+            await db.commit()
+    except TimeoutError as e:
+        raise ApiError(409, "conflict", "server is busy, try again") from e
+    return _accepted({"target": req.target, "host_key": observed, "fingerprint": fingerprint, "job_id": job.id})
 
 
 async def _render_options_container(db: AsyncSession, server_id: int, container: str):

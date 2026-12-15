@@ -143,13 +143,19 @@ The panel stores the server's host key on first contact. It then imports every s
 
 The SSH user needs `sudo` without a password, as for the desktop app.
 
-If a server's host key changes (for example, after a reinstall), the panel stops working with that server until an administrator accepts the new key.
+If a server's host key changes (for example, after a reinstall), the panel stops working with that server until an administrator accepts the new key. **Check host key** opens a review showing the pinned fingerprint next to the one the server presents now; accepting is bound to that exact address, port and fingerprint, so a key swapped in between is refused. The review is available at any time, not only after an error.
+
+Every parameter can be changed later with the **Edit** button — on a servers list row or in the server page header. Only the fields you actually changed are sent, so two administrators editing different parameters do not overwrite each other. The password and private key fields start empty: leave them empty to keep the stored secret, type a new one to replace it. A changed server address or client relay address only reaches configs issued afterwards — re-issue the configs on the devices.
 
 ### Cascaded servers: client address and SSH jump host
 
 When clients connect through a relay rather than directly to the server (for example, a Russian entry forwarding to a foreign Xray), set **"Client address (relay)"**: that address goes into the client configs (`address`/`server`, `hostName`, the `vless://` link), while SSH management and the REALITY invariant checks stay bound to the server's real address. Empty means the server address is used. Limitation: the relay address applies to every container on the server and does not change the port; this fits an Xray 443→443 cascade, for other protocols make sure the relay forwards the right port.
 
-When the server only accepts SSH from another host (for example, an exit node behind a firewall reachable only through an intermediate VPS), fill in the **SSH jump host**: address, port, user and a password or key. The panel reaches the server through that jump (an SSH tunnel); each hop's host key is stored separately. Jump secrets are encrypted in the database and never shown in the UI. Changing the jump does not re-pin the server's stored host key — use "Accept new key" if it changed. Remove the jump with the "Remove jump" button (or `PATCH {"ssh_jump": null}`).
+When the server only accepts SSH from another host (for example, an exit node behind a firewall reachable only through an intermediate VPS), fill in the **SSH jump host**: address, port, user and a password or key. The panel reaches the server through that jump (an SSH tunnel); each hop's host key is stored separately. Jump secrets are encrypted in the database and never shown in the UI.
+
+The **Edit** button changes any of these later: the jump address, port, user, credentials and the client relay address. Changing the port or the user needs no credentials — leave the jump password and key empty and the stored ones are reused. Pointing the jump at a different address does require a password or key. Clearing the jump address by hand is refused; use the explicit **Remove jump** button (or `PATCH {"ssh_jump": null}`), which can still be undone before saving. Changing the jump does not re-pin the server's stored host key.
+
+**Check host key** and **Check jump host key** verify and accept each hop independently, so a changed jump key can be accepted without touching the server's key and vice versa. If the jump key mismatches while the server is being inspected, the panel reports it instead of pinning anything.
 
 Example for a Moscow → Germany → Netherlands cascade: server `31.76.54.100` (Germany, Xray), jump `194.87.216.254` (Netherlands), client address `89.37.193.163` (Moscow relay).
 

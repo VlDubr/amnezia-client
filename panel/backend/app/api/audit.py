@@ -11,8 +11,9 @@ from app.db.models import AuditLog
 router = APIRouter(prefix="/api/admin/audit", tags=["admin"])
 
 
-def audit(db: AsyncSession, actor: str, action: str, target: str, **details: Any) -> None:
-    """Adds an audit entry to the current transaction; the caller commits."""
+def audit(db: AsyncSession, actor: str, action: str, target: str, /, **details: Any) -> None:
+    """Adds an audit entry to the current transaction; the caller commits. The four leading arguments are
+    positional-only so that a detail may itself be named `target`, `action` or `actor`."""
     db.add(AuditLog(actor=actor, action=action, target=target, details_json=details))
 
 

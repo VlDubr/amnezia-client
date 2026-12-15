@@ -91,6 +91,23 @@ export type ServerInfo = {
   metrics_iface: string | null;
 };
 
+/** A server PATCH answers with the server and, when the change needs one, the reconcile job it queued. */
+export type ServerPatchResult = ServerInfo & { sync_job_id?: number };
+
+export type HostKeyTarget = "server" | "jump";
+
+/** What the panel pins for one SSH hop versus what that hop presents right now. */
+export type HostKeyInspection = {
+  target: HostKeyTarget;
+  host: string;
+  port: number;
+  current_host_key: string | null;
+  current_fingerprint: string | null;
+  observed_host_key: string;
+  observed_fingerprint: string;
+  changed: boolean;
+};
+
 export type XrayRenderOptionsPatch = {
   mobile_fingerprint?: string | null;
   fragment?: { length?: string | null; interval?: string | null } | null;
