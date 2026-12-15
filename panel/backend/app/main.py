@@ -74,7 +74,10 @@ def create_app(settings: Settings | None = None,
         "login_ip": RateLimiter(20, 60, clock),
         "invite_ip": RateLimiter(10, 3600, clock),
         "reset_ip": RateLimiter(10, 3600, clock),
+        "host_key_inspect": RateLimiter(20, 60, clock),
     }
+    # Bound concurrent outbound host-key reads so an admin cannot fan out unlimited SSH connections.
+    app.state.host_key_inspect_slots = asyncio.Semaphore(4)
     install_error_handlers(app)
 
     @app.get("/api/health")

@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 import traceback
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import asyncssh
 import pytest
@@ -13,14 +13,16 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
 from app.api.admin_servers import ServerIn, ServerPatch
+from app.db.models import Server
 from app.errors import ApiError, install_error_handlers, sanitize_validation_errors
-from app.services.servers import clean_host, clean_user, normalize_host, resolve_jump_patch
+from app.services.servers import clean_host, clean_user, connection_revision, normalize_host, resolve_jump_patch
 from app.ssh.conn import (
     HostKeyMismatch,
     RemoteError,
     SshTarget,
     fetch_host_key,
     host_key_fingerprint,
+    open_remote,
     validate_private_key,
 )
 
@@ -430,3 +432,105 @@ async def test_fetch_host_key_still_wraps_transport_failures():
     with patch("app.ssh.conn.asyncssh.get_server_host_key", side_effect=refuse), pytest.raises(RemoteError) as e:
         await fetch_host_key("203.0.113.10", 22)
     assert "cannot reach 203.0.113.10:22" in str(e.value)
+
+
+# --- L3: strict RFC 1123 DNS allowlist and Unicode Cf rejection --------------
+
+
+@pytest.mark.parametrize("value", ["h", "example.com", "sub-1.example.com.", "Example.COM", "a.b", "host"])
+def test_clean_host_accepts_strict_dns_names(value):
+    assert clean_host(value) == value
+
+
+@pytest.mark.parametrize("value", ["-a.com", "a-.com", "a..b", ".a", "bad_host", "a_b.com", "example-.com",
+                                   "-example.com", "a" * 64 + ".com", "example.com\u202e", "example\u200b.com",
+                                   "example\u200f.com", "\u0435xample.com"])
+def test_clean_host_rejects_malformed_or_confusable_dns(value):
+    with pytest.raises(ValueError):
+        clean_host(value)
+
+
+def test_clean_host_rejects_a_overlong_hostname():
+    with pytest.raises(ValueError):
+        clean_host(".".join(["a" * 63] * 4) + ".com")  # 4*63 + 3 dots + 4 = 260 > 253
+
+
+def test_has_control_chars_rejects_format_characters():
+    from app.services.servers import has_control_chars
+
+    assert has_control_chars("abc\u202edef")  # bidi override
+    assert has_control_chars("abc\u200bdef")  # zero-width space
+    assert has_control_chars("abc\x00def")  # control
+    assert not has_control_chars("example.com")
+
+
+def test_format_characters_are_also_rejected_in_names_and_users():
+    # has_control_chars is shared, so the Cf rejection deliberately widens to display names and SSH users.
+    from app.api.admin_servers import _clean_name_value
+
+    with pytest.raises(ValueError):
+        _clean_name_value("bad\u200bname")
+    with pytest.raises(ValueError):
+        clean_user("bad\u202euser")
+
+
+# --- H1: connection revision ------------------------------------------------
+
+
+def _revision_server(**overrides) -> Server:
+    base = {"name": "s", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_secret_enc": "enc1",
+            "host_key": "key1", "ssh_jump_enc": None}
+    return Server(**{**base, **overrides})
+
+
+def test_connection_revision_is_deterministic_domain_separated_and_sensitive():
+    server = _revision_server()
+    rev = connection_revision(server)
+    assert rev == connection_revision(server)
+    assert len(rev) == 64 and all(c in "0123456789abcdef" for c in rev)
+    bare = hashlib.sha256(json.dumps([server.host, server.ssh_port, server.ssh_user, server.ssh_secret_enc,
+                                      server.host_key, server.ssh_jump_enc]).encode()).hexdigest()
+    assert rev != bare  # the domain-separation prefix makes it a distinct token
+    for field, value in [("host", "h2"), ("ssh_port", 2222), ("ssh_user", "admin"), ("ssh_secret_enc", "enc2"),
+                         ("host_key", "key2"), ("ssh_jump_enc", "jump-enc")]:
+        assert connection_revision(_revision_server(**{field: value})) != rev
+    # metadata that is not part of the connection does not bump the revision
+    assert connection_revision(_revision_server(name="other", client_host="relay", bandwidth_mbps=100)) == rev
+
+
+# --- H2: fail closed on a missing host-key pin ------------------------------
+
+
+async def test_open_remote_fails_closed_on_an_unpinned_target():
+    target = SshTarget(host="h", port=22, user="root", password="pw", private_key=None, host_key=None)
+    with patch("app.ssh.conn.asyncssh.connect", new=AsyncMock()) as connect, pytest.raises(HostKeyMismatch):
+        async with open_remote(target):
+            pass
+    connect.assert_not_called()  # refused before any connection is attempted
+
+
+async def test_fetch_host_key_fails_closed_on_an_unpinned_jump():
+    jump = SshTarget(host="jump.example.com", port=22, user="root", password="pw", private_key=None, host_key=None)
+    with patch("app.ssh.conn.asyncssh.connect", new=AsyncMock()) as connect, \
+            patch("app.ssh.conn.asyncssh.get_server_host_key", new=AsyncMock()) as get_key, \
+            pytest.raises(HostKeyMismatch):
+        await fetch_host_key("203.0.113.10", 22, jump=jump)
+    connect.assert_not_called()
+    get_key.assert_not_called()
+
+
+async def test_allow_unpinned_permits_a_first_contact_connection():
+    target = SshTarget(host="h", port=22, user="root", password="pw", private_key=None, host_key=None,
+                       allow_unpinned=True)
+
+    class FakeConn:
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            return None
+
+    with patch("app.ssh.conn.asyncssh.connect", new=AsyncMock(return_value=FakeConn())) as connect:
+        async with open_remote(target) as remote:
+            assert remote.host == "h"
+    connect.assert_awaited_once()

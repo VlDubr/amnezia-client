@@ -21,8 +21,9 @@ class SshTarget:
     user: str
     password: str | None
     private_key: str | None
-    host_key: str | None  # OpenSSH public key line pinned on first contact (TOFU); None accepts any key
+    host_key: str | None  # OpenSSH public key line pinned on first contact (TOFU); None fails closed
     jump: "SshTarget | None" = None  # reach this host through another target's connection (SSH tunnel)
+    allow_unpinned: bool = False  # only for first-contact key reads and tests: accept any key when host_key is None
 
 
 @dataclass(frozen=True)
@@ -137,8 +138,12 @@ def _connection_options(target: SshTarget) -> dict:
         pinned = asyncssh.import_public_key(target.host_key)
         options["known_hosts"] = ([pinned], [], [])
         options["server_host_key_algs"] = [alg.decode() for alg in pinned.sig_algorithms]
-    else:
+    elif target.allow_unpinned:
         options["known_hosts"] = None
+    else:
+        # Fail closed: an unpinned endpoint must go through explicit inspect + accept, never connect blindly.
+        # HostKeyMismatch is a RemoteError, not a ValueError, so _connect's except ValueError does not swallow it.
+        raise HostKeyMismatch(f"host key of {target.host} is not pinned")
     return options
 
 

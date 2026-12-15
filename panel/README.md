@@ -155,7 +155,9 @@ When the server only accepts SSH from another host (for example, an exit node be
 
 The **Edit** button changes any of these later: the jump address, port, user, credentials and the client relay address. Changing the port or the user needs no credentials — leave the jump password and key empty and the stored ones are reused. Pointing the jump at a different address does require a password or key. Clearing the jump address by hand is refused; use the explicit **Remove jump** button (or `PATCH {"ssh_jump": null}`), which can still be undone before saving. Changing the jump does not re-pin the server's stored host key.
 
-**Check host key** and **Check jump host key** verify and accept each hop independently, so a changed jump key can be accepted without touching the server's key and vice versa. If the jump key mismatches while the server is being inspected, the panel reports it instead of pinning anything.
+Any PATCH that touches a connection field (`host`, `ssh_port`, `ssh_user`, `ssh_password`, `ssh_private_key`, `ssh_jump` — including removing the jump) must carry `expected_revision`, the `connection_revision` returned by `GET /api/admin/servers/{id}`, so a stale overwrite is refused with `409 server_modified`. Metadata-only edits (name, relay address, availability, capacity) do not need it.
+
+**Check host key** and **Check jump host key** verify and accept each hop independently, so a changed jump key can be accepted without touching the server's key and vice versa. Inspection is `POST /api/admin/servers/{id}/host-key/inspect {target}`; accepting is bound to the observed address, port, fingerprint and connection revision. If the jump key mismatches (or is not pinned yet) while the server is being inspected, the panel reports it instead of pinning anything — inspect and accept the jump key first, then the server key.
 
 Example for a Moscow → Germany → Netherlands cascade: server `31.76.54.100` (Germany, Xray), jump `194.87.216.254` (Netherlands), client address `89.37.193.163` (Moscow relay).
 

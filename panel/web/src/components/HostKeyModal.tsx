@@ -6,8 +6,10 @@ import { keys, useAction } from "../api/hooks";
 import type { HostKeyInspection, HostKeyTarget } from "../api/types";
 import { ErrorAlert } from "./ErrorAlert";
 
-type AcceptResult = { target: HostKeyTarget; host_key: string; fingerprint: string; job_id: number };
-type AcceptBody = { target: HostKeyTarget; expected_host: string; expected_port: number; expected_fingerprint: string };
+type AcceptResult = { target: HostKeyTarget; host_key: string; fingerprint: string; job_id: number; connection_revision: string };
+type AcceptBody = {
+  target: HostKeyTarget; expected_host: string; expected_port: number; expected_fingerprint: string; expected_revision: string;
+};
 
 /** Compares the key the panel pins for one SSH hop with the key that hop presents right now. Accepting is
  * bound to the endpoint and fingerprint the admin actually saw, so a key swapped in between is refused. */
@@ -44,7 +46,7 @@ export function HostKeyModal({ serverId, target, onClose, onAccepted }: {
     setLoading(true);
     setData(null);
     setInspectError(null);
-    api<HostKeyInspection>(`/api/admin/servers/${serverId}/host-key?target=${target}`)
+    api<HostKeyInspection>(`/api/admin/servers/${serverId}/host-key/inspect`, { method: "POST", body: { target } })
       .then((d) => {
         if (alive) setData(d);
       })
@@ -88,7 +90,7 @@ export function HostKeyModal({ serverId, target, onClose, onAccepted }: {
                     <Button size="xs" color="red" loading={accept.isPending}
                       onClick={() => accept.mutate({
                         target: data.target, expected_host: data.host, expected_port: data.port,
-                        expected_fingerprint: data.observed_fingerprint,
+                        expected_fingerprint: data.observed_fingerprint, expected_revision: data.connection_revision,
                       })}>
                       {t("admin.accept_host_key")}
                     </Button>

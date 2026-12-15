@@ -25,6 +25,7 @@ export function ServerEditModal({ server, onClose, onSaved }: {
     id === undefined ? [] : [keys.server(id), keys.servers, ["admin", "server", id, "load"]],
     (res) => {
       onSaved?.(res);
+      setForm(EMPTY_SERVER);
       onClose();
     },
   );
@@ -35,8 +36,11 @@ export function ServerEditModal({ server, onClose, onSaved }: {
   const hydratedFor = useRef<number | null>(null);
   useEffect(() => {
     if (!server) {
+      // Closing wipes any typed password/key so no plaintext secret lingers in state after the modal is gone.
       hydratedFor.current = null;
       setBase(null);
+      setForm(EMPTY_SERVER);
+      save.reset();
       return;
     }
     if (hydratedFor.current === server.id) return;

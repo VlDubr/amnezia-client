@@ -136,7 +136,8 @@ export default function ServersPage() {
         </ScrollArea>
       )}
 
-      <Modal opened={adding} onClose={() => setAdding(false)} title={t("admin.add_server")} size="lg">
+      <Modal opened={adding} onClose={() => { setAdding(false); setForm(EMPTY_SERVER); add.reset(); }}
+        title={t("admin.add_server")} size="lg">
         <form onSubmit={submit}>
           <Stack>
             <ErrorAlert error={add.error} />

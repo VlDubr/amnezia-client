@@ -1,3 +1,4 @@
+import hmac
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
@@ -68,7 +69,7 @@ async def current_principal(request: Request, db: Db, clock: ClockDep) -> Princi
         raise ApiError(401, "unauthorized", "authentication required")
     if via_cookie and request.method not in _SAFE_METHODS:
         csrf = request.cookies.get(CSRF_COOKIE)
-        if not csrf or request.headers.get(CSRF_HEADER) != csrf:
+        if not csrf or not hmac.compare_digest(csrf, request.headers.get(CSRF_HEADER) or ""):
             raise ApiError(403, "csrf", "missing or invalid CSRF token")
     now = clock.now()
     session = (await db.execute(select(Session).where(Session.token_hash == sha256_hex(token)))).scalar_one_or_none()

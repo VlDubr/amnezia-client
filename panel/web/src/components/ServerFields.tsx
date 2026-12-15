@@ -40,11 +40,93 @@ export function normalizeHost(h: string): string {
   return h.trim();
 }
 
-/** Canonical host identity so DNS case, trailing dot, and IPv6 brackets match backend `normalize_host`. */
-function hostIdentity(h: string): string {
+/** A dotted-quad IPv4 tail as two 16-bit groups, or null when it is not a valid IPv4 address.
+ * Leading zeros are rejected, matching Python's `ipaddress`. */
+function ipv4Groups(s: string): [number, number] | null {
+  const octets = s.split(".");
+  if (octets.length !== 4) return null;
+  const nums: number[] = [];
+  for (const o of octets) {
+    if (!/^\d{1,3}$/.test(o) || (o.length > 1 && o[0] === "0")) return null;
+    const n = Number(o);
+    if (n > 255) return null;
+    nums.push(n);
+  }
+  return [(nums[0] << 8) | nums[1], (nums[2] << 8) | nums[3]];
+}
+
+/** Expands one side of an IPv6 address into 16-bit groups. An embedded IPv4 tail is only valid at the very
+ * end of the whole address, so it is accepted only when `isTail` and it is the last piece. */
+function ipv6Side(side: string, isTail: boolean): number[] | null {
+  if (side === "") return [];
+  const pieces = side.split(":");
+  const groups: number[] = [];
+  for (let i = 0; i < pieces.length; i++) {
+    const piece = pieces[i];
+    if (piece.includes(".")) {
+      if (!isTail || i !== pieces.length - 1) return null;
+      const v4 = ipv4Groups(piece);
+      if (v4 === null) return null;
+      groups.push(v4[0], v4[1]);
+    } else {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(piece)) return null;
+      groups.push(parseInt(piece, 16));
+    }
+  }
+  return groups;
+}
+
+/** Canonical IPv6 text identical to Python `str(ipaddress.ip_address(...))`: lowercase, no leading zeros,
+ * the longest zero run compressed (leftmost on ties), and an IPv4-mapped address rendered with a dotted
+ * tail. Returns null when the string is not a valid IPv6 address. */
+function canonicalIpv6(bare: string): string | null {
+  if (!bare.includes(":") || bare.includes("%")) return null;
+  const halves = bare.split("::");
+  if (halves.length > 2) return null;
+  let groups: number[];
+  if (halves.length === 2) {
+    const left = ipv6Side(halves[0], false);
+    const right = ipv6Side(halves[1], true);
+    if (left === null || right === null) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...new Array<number>(missing).fill(0), ...right];
+  } else {
+    const g = ipv6Side(bare, true);
+    if (g === null || g.length !== 8) return null;
+    groups = g;
+  }
+  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
+    const a = groups[6];
+    const b = groups[7];
+    return `::ffff:${a >> 8}.${a & 255}.${b >> 8}.${b & 255}`;
+  }
+  const hextets = groups.map((g) => g.toString(16));
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < hextets.length; i++) {
+    if (hextets[i] === "0") {
+      if (curStart === -1) curStart = i;
+      curLen += 1;
+      if (curLen > bestLen) { bestLen = curLen; bestStart = curStart; }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen > 1) {
+    return `${hextets.slice(0, bestStart).join(":")}::${hextets.slice(bestStart + bestLen).join(":")}`;
+  }
+  return hextets.join(":");
+}
+
+/** Canonical host identity so DNS case, trailing dot, IPv6 brackets and shorthand match backend `normalize_host`. */
+export function hostIdentity(h: string): string {
   const s = normalizeHost(h);
   const bare = s.startsWith("[") && s.endsWith("]") ? s.slice(1, -1) : s;
-  return bare.includes(":") ? bare.toLowerCase() : bare.toLowerCase().replace(/\.+$/, "");
+  return canonicalIpv6(bare) ?? bare.toLowerCase().replace(/\.+$/, "");
 }
 
 export type ServerPatchBody = {
@@ -57,6 +139,8 @@ export type ServerPatchBody = {
   enabled_for_users?: boolean;
   client_host?: string | null;
   ssh_jump?: { host: string; port: number; user: string; password?: string; private_key?: string } | null;
+  /** Required whenever a connection field changes; echoes the loaded ServerInfo.connection_revision. */
+  expected_revision?: string;
 };
 
 export type ServerPatchPlan = {
@@ -112,6 +196,12 @@ export function buildServerPatch(initial: ServerInfo, form: ServerFieldValues): 
       body.ssh_jump = jump;
     }
   }
+
+  // A connection change must carry the revision it was diffed against, so the backend can refuse a stale
+  // overwrite. Metadata-only edits (name, relay address, availability) do not need it.
+  const connectionChanged = body.host !== undefined || body.ssh_port !== undefined || body.ssh_user !== undefined
+    || body.ssh_password !== undefined || body.ssh_private_key !== undefined || body.ssh_jump !== undefined;
+  if (connectionChanged) body.expected_revision = initial.connection_revision;
 
   const valid = name !== "" && host !== "" && sshUser !== "" && form.ssh_port !== ""
     && jumpFieldsOk && !jumpHostRequiredError && !jumpCredsMissing;
@@ -172,7 +262,13 @@ export function ServerFields({
           onChange={(e) => set({ client_host: e.currentTarget.value })} />
         {edit && clientHostChanged && <Text size="xs" c="dimmed">{t("admin.client_host_reissue_hint")}</Text>}
         <TextInput label={t("admin.ssh_jump_host")} value={value.ssh_jump_host} error={jumpHostError}
-          onChange={(e) => set({ ssh_jump_host: e.currentTarget.value })} />
+          onChange={(e) => {
+            const host = e.currentTarget.value;
+            // Credentials typed for one jump host must never ride along to another: any address edit wipes them.
+            set(host === value.ssh_jump_host
+              ? { ssh_jump_host: host }
+              : { ssh_jump_host: host, ssh_jump_password: "", ssh_jump_key: "" });
+          }} />
         {value.jump_removed ? (
           <Alert color="orange">
             <Stack gap="xs">
@@ -206,7 +302,8 @@ export function ServerFields({
               : initial?.ssh_jump && jumpHost !== "" && <Text size="xs" c="dimmed">{t("admin.keep_jump_secret_hint")}</Text>}
             {initial?.ssh_jump && (
               <Group>
-                <Button size="xs" variant="subtle" color="red" onClick={() => set({ jump_removed: true })}>
+                <Button size="xs" variant="subtle" color="red"
+                  onClick={() => set({ jump_removed: true, ssh_jump_password: "", ssh_jump_key: "" })}>
                   {t("admin.ssh_jump_remove")}
                 </Button>
               </Group>

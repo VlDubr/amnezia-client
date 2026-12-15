@@ -9,7 +9,8 @@ from app.ssh.conn import RemoteError, SshTarget, open_remote
 
 
 def target(host: str, jump: SshTarget | None = None, key: str | None = None) -> SshTarget:
-    return SshTarget(host=host, port=22, user="root", password="pw", private_key=key, host_key=None, jump=jump)
+    return SshTarget(host=host, port=22, user="root", password="pw", private_key=key, host_key=None, jump=jump,
+                     allow_unpinned=True)
 
 
 class FakeConn:

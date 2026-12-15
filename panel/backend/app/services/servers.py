@@ -1,7 +1,9 @@
 """Server credentials and container discovery."""
 
+import hashlib
 import ipaddress
 import json
+import re
 import unicodedata
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
@@ -20,15 +22,19 @@ from app.ssh.conn import Remote, RemoteError, SshTarget, open_remote, validate_p
 RemoteFactory = Callable[[Server], AbstractAsyncContextManager[Remote]]
 
 _FORBIDDEN_HOST_CHARS = "/@#?\\\"'<>|$`;&()*~!{}"
+# RFC 1123 label: ASCII alnum, inner hyphens allowed, no leading/trailing hyphen, 1..63 chars.
+_DNS_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 def has_control_chars(value: str) -> bool:
-    return any(ord(c) < 0x20 or ord(c) == 0x7F or unicodedata.category(c) == "Cc" for c in value)
+    # Cc (control) and Cf (format: bidi overrides, zero-width joiners/spaces) can both spoof or hide a host.
+    return any(ord(c) < 0x20 or ord(c) == 0x7F or unicodedata.category(c) in ("Cc", "Cf") for c in value)
 
 
 def clean_host(value: str, *, allow_empty: bool = False) -> str | None:
     """A bare hostname or IP. The host is interpolated into shell scripts on the server, so a scheme, port,
-    path or credential must never ride along. IPv6 is returned bare, without the brackets a URL would need."""
+    path or credential must never ride along. IPv6 is returned bare, without the brackets a URL would need.
+    A DNS name must be a strict RFC 1123 hostname: ASCII labels, no empty labels, no Unicode confusables."""
     if has_control_chars(value):
         raise ValueError("host must not contain control characters")
     v = value.strip()
@@ -46,8 +52,20 @@ def clean_host(value: str, *, allow_empty: bool = False) -> str | None:
     except ValueError:
         if any(c in ":[]" for c in v) or v == ".":
             raise ValueError("must be a bare hostname or IP without a port") from None
+        hostname = v.removesuffix(".")  # a single trailing dot is the FQDN root, not a label
+        if not 1 <= len(hostname) <= 253 or not all(_DNS_LABEL_RE.fullmatch(label) for label in hostname.split(".")):
+            raise ValueError("must be a bare hostname or IP without a port")
         return v
     return candidate
+
+
+def connection_revision(server: Server) -> str:
+    """Optimistic-concurrency token over the stored connection settings. Hashes ciphertexts, never plaintext,
+    and changes whenever the endpoint, credentials, jump host or pinned host key changes. Domain-separated so
+    the digest cannot collide with a hash of the same fields used for another purpose."""
+    payload = json.dumps(["panel-conn-rev-v1", server.host, server.ssh_port, server.ssh_user,
+                          server.ssh_secret_enc, server.host_key, server.ssh_jump_enc])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def normalize_host(host: str) -> str:

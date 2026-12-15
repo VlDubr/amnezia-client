@@ -78,6 +78,8 @@ export type ServerInfo = {
   host_key: string | null;
   client_host: string | null;
   ssh_jump: { host: string; port: number; user: string } | null;
+  /** Bumped on every connection-settings change; a PATCH touching connection fields must echo it. */
+  connection_revision: string;
   imported_at: string | null;
   last_ok_at: string | null;
   last_error: string | null;
@@ -106,6 +108,7 @@ export type HostKeyInspection = {
   observed_host_key: string;
   observed_fingerprint: string;
   changed: boolean;
+  connection_revision: string;
 };
 
 export type XrayRenderOptionsPatch = {

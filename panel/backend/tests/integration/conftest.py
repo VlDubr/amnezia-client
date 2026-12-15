@@ -35,12 +35,12 @@ def sshhost():
         port = int(docker("port", name, "22").splitlines()[0].rsplit(":", 1)[1])
         deadline = time.time() + 30
         while "Server listening" not in subprocess.run(["docker", "logs", name], capture_output=True,
-                                                          text=True).stderr:
+                                                          text=True, check=False).stderr:
             if time.time() > deadline:
                 raise RuntimeError("sshd did not start")
             time.sleep(0.3)
         yield SshTarget(host="127.0.0.1", port=port, user="panel", password=SSH_PASSWORD, private_key=None,
-                        host_key=None)
+                        host_key=None, allow_unpinned=True)
     finally:
         docker("rm", "-f", name, check=False)
 

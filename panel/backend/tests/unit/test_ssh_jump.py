@@ -1,10 +1,14 @@
 """Sealing and resolving the optional SSH jump host of a server."""
 
 import json
+from unittest.mock import AsyncMock, patch
+
+import pytest
 
 from app.db.models import Server
 from app.security.secretbox import SecretBox
 from app.services.servers import jump_target, seal_jump_secret, seal_ssh_secret, ssh_target
+from app.ssh.conn import HostKeyMismatch, fetch_host_key
 from tests.conftest import MASTER_KEY
 
 BOX = SecretBox(MASTER_KEY)
@@ -46,3 +50,11 @@ def test_jump_target_defaults_missing_port_to_22():
 def test_ssh_target_without_jump_stays_positional_compatible():
     target = ssh_target(server_with_jump(None), BOX)
     assert target.jump is None
+
+
+async def test_legacy_jump_without_a_pinned_key_fails_closed():
+    jump = jump_target(server_with_jump({"host": "j", "user": "root", "password": "p"}), BOX)
+    assert jump.host_key is None and jump.allow_unpinned is False
+    with patch("app.ssh.conn.asyncssh.connect", new=AsyncMock()) as connect, pytest.raises(HostKeyMismatch):
+        await fetch_host_key("203.0.113.10", 22, jump=jump)
+    connect.assert_not_called()  # a legacy unpinned jump must go through inspect + accept, never connect blindly

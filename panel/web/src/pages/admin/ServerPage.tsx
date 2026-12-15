@@ -38,7 +38,9 @@ export default function ServerPage() {
     refresh,
   );
   const removeJump = useAction(
-    () => api<ServerPatchResult>(`/api/admin/servers/${id}`, { method: "PATCH", body: { ssh_jump: null } }),
+    (expectedRevision: string) => api<ServerPatchResult>(`/api/admin/servers/${id}`, {
+      method: "PATCH", body: { ssh_jump: null, expected_revision: expectedRevision },
+    }),
     refresh,
     (res) => { if (res.sync_job_id !== undefined) setJobId(res.sync_job_id); },
   );
@@ -141,7 +143,7 @@ export default function ServerPage() {
             )}
             {s.ssh_jump && (
               <Button size="xs" variant="subtle" color="red" loading={removeJump.isPending}
-                onClick={() => confirmAction(t("admin.ssh_jump_remove"), () => removeJump.mutate())}>
+                onClick={() => confirmAction(t("admin.ssh_jump_remove"), () => removeJump.mutate(s.connection_revision))}>
                 {t("admin.ssh_jump_remove")}
               </Button>
             )}
